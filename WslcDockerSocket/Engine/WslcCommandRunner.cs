@@ -31,31 +31,18 @@ internal sealed class WslcCommandRunner(string? session = null) : IWslcCommandRu
     private const int MaximumOutputCharacters = 16 * 1024 * 1024;
     private const int StreamingBufferBytes = 81920;
 
-    // wslc's session RPC channel does not tolerate concurrent invocations reliably (observed as a raw
-    // RPC_E_DISCONNECTED failure from wslc itself), so one-shot commands are serialized process-wide. This
-    // matters once a container's own Docker client (e.g. Testcontainers' Ryuk over DOCKER_HOST) can call back
-    // into this engine while the original request that created it is still running.
-    private static readonly SemaphoreSlim WslcSessionGate = new(1, 1);
-
     public async Task<WslcCommandResult> RunAsync(IReadOnlyList<string> command, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(command);
-        await WslcSessionGate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            var result = await ExecuteAsync(BuildArguments(command, session), ct).ConfigureAwait(false);
-            if (!IndicatesMissingSession(result)) return result;
 
-            // wslc only ever selects an existing session, so the configured one is brought up by running a
-            // read-only command without it first. The requested command is never retried unqualified: a
-            // mutation would then run in the wrong session.
-            await ExecuteAsync(["container", "list", "--format", "json"], ct).ConfigureAwait(false);
-            return await ExecuteAsync(BuildArguments(command, session), ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            WslcSessionGate.Release();
-        }
+        var result = await ExecuteAsync(BuildArguments(command, session), ct).ConfigureAwait(false);
+        if (!IndicatesMissingSession(result)) return result;
+
+        // wslc only ever selects an existing session, so the configured one is brought up by running a
+        // read-only command without it first. The requested command is never retried unqualified: a
+        // mutation would then run in the wrong session.
+        await ExecuteAsync(["container", "list", "--format", "json"], ct).ConfigureAwait(false);
+        return await ExecuteAsync(BuildArguments(command, session), ct).ConfigureAwait(false);
     }
 
     private bool IndicatesMissingSession(WslcCommandResult result) =>
@@ -97,48 +84,41 @@ internal sealed class WslcCommandRunner(string? session = null) : IWslcCommandRu
     {
         ArgumentNullException.ThrowIfNull(command);
         ArgumentNullException.ThrowIfNull(input);
-        await WslcSessionGate.WaitAsync(ct).ConfigureAwait(false);
+
+        using var process = Start(BuildArguments(command, session), redirectStandardInput: true);
+        var standardOutput = ReadBoundedAsync(process.StandardOutput);
+        var standardError = ReadBoundedAsync(process.StandardError);
         try
         {
-            using var process = Start(BuildArguments(command, session), redirectStandardInput: true);
-            var standardOutput = ReadBoundedAsync(process.StandardOutput);
-            var standardError = ReadBoundedAsync(process.StandardError);
-            try
-            {
-                await input.CopyToAsync(process.StandardInput.BaseStream, ct).ConfigureAwait(false);
-                await process.StandardInput.BaseStream.FlushAsync(ct).ConfigureAwait(false);
-                process.StandardInput.Close();
-                await process.WaitForExitAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                Kill(process);
-                await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-                await Task.WhenAll(standardOutput, standardError).ConfigureAwait(false);
-                throw;
-            }
-            catch
-            {
-                Kill(process);
-                await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-                await Task.WhenAll(standardOutput, standardError).ConfigureAwait(false);
-                throw;
-            }
-
-            var output = await standardOutput.ConfigureAwait(false);
-            var error = await standardError.ConfigureAwait(false);
-            if (output.ExceededLimit || error.ExceededLimit)
-            {
-                throw new DockerApiException(StatusCodes.Status500InternalServerError,
-                    $"wslc command output exceeds the {MaximumOutputCharacters} character buffering limit.");
-            }
-
-            return new WslcCommandResult(output.Value, error.Value, process.ExitCode);
+            await input.CopyToAsync(process.StandardInput.BaseStream, ct).ConfigureAwait(false);
+            await process.StandardInput.BaseStream.FlushAsync(ct).ConfigureAwait(false);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
         }
-        finally
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            WslcSessionGate.Release();
+            Kill(process);
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            await Task.WhenAll(standardOutput, standardError).ConfigureAwait(false);
+            throw;
         }
+        catch
+        {
+            Kill(process);
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            await Task.WhenAll(standardOutput, standardError).ConfigureAwait(false);
+            throw;
+        }
+
+        var output = await standardOutput.ConfigureAwait(false);
+        var error = await standardError.ConfigureAwait(false);
+        if (output.ExceededLimit || error.ExceededLimit)
+        {
+            throw new DockerApiException(StatusCodes.Status500InternalServerError,
+                $"wslc command output exceeds the {MaximumOutputCharacters} character buffering limit.");
+        }
+
+        return new WslcCommandResult(output.Value, error.Value, process.ExitCode);
     }
 
     public async Task StreamAsync(IReadOnlyList<string> command,
