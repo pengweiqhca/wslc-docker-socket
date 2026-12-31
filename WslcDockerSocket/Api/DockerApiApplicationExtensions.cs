@@ -175,7 +175,8 @@ internal static partial class DockerApiApplicationExtensions
             async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
             {
                 await engine
-                    .DeleteContainerAsync(id, DockerQuery.ReadBoolean(context.Request.Query, "force", false), ct)
+                    .DeleteContainerAsync(id, DockerQuery.ReadBoolean(context.Request.Query, "force", false),
+                        DockerQuery.ReadBoolean(context.Request.Query, "v", false), ct)
                     .ConfigureAwait(false);
                 return Results.StatusCode(StatusCodes.Status204NoContent);
             });
@@ -257,14 +258,30 @@ internal static partial class DockerApiApplicationExtensions
     private static async Task PullImageAsync(HttpContext context, WslcDockerEngine engine, CancellationToken ct)
     {
         var image = DockerImageReference.FromPullQuery(context.Request.Query);
-        await engine.PullImageAsync(image, context.Request.Headers["X-Registry-Auth"].ToString(), ct)
-            .ConfigureAwait(false);
+        // Fields only: nothing is sent until the first progress message, so a pull that fails before then, such as
+        // one for a missing image, still gets an error status.
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "application/json";
-        await JsonSerializer.SerializeAsync(context.Response.Body,
-                new { status = $"Downloaded newer image for {image.CanonicalName}" }, DockerJson.Options, ct)
-            .ConfigureAwait(false);
-        await context.Response.WriteAsync("\n", ct).ConfigureAwait(false);
+        try
+        {
+            await engine.PullImageAsync(image, context.Request.Headers["X-Registry-Auth"].ToString(),
+                    (progress, cancellationToken) => WriteJsonLineAsync(context.Response, progress, cancellationToken), ct)
+                .ConfigureAwait(false);
+        }
+        catch (DockerApiException exception) when (context.Response.HasStarted)
+        {
+            // The status has already been sent, so Docker reports a late failure inside the stream.
+            await WriteJsonLineAsync(context.Response,
+                new { errorDetail = new { message = exception.Message }, error = exception.Message }, ct)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private static async ValueTask WriteJsonLineAsync<T>(HttpResponse response, T message, CancellationToken ct)
+    {
+        await JsonSerializer.SerializeAsync(response.Body, message, DockerJson.Options, ct).ConfigureAwait(false);
+        await response.WriteAsync("\n", ct).ConfigureAwait(false);
+        await response.Body.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private static async Task WriteLogsAsync(string id, HttpContext context, WslcDockerEngine engine,
@@ -308,14 +325,13 @@ internal static partial class DockerApiApplicationExtensions
     private static async Task WriteEventsAsync(HttpContext context, WslcDockerEngine engine, CancellationToken ct)
     {
         // Status code and content type are only set as fields here, matching WriteLogsAsync; nothing is sent to
-        // the client until the first event's flush below, so an invalid "until"/filters query still surfaces as
-        // a normal 501 through the exception middleware instead of a response that already claims 200.
+        // the client until the first event's flush below, so an unsupported filter still surfaces as a normal 501
+        // through the exception middleware instead of a response that already claims 200.
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "application/json";
         await engine.StreamEventsAsync(context.Request.Query, async (dockerEvent, cancellationToken) =>
         {
-            await JsonSerializer.SerializeAsync(context.Response.Body, dockerEvent, DockerJson.Options, cancellationToken)
-                .ConfigureAwait(false);
+            await context.Response.WriteAsync(dockerEvent, cancellationToken).ConfigureAwait(false);
             await context.Response.WriteAsync("\n", cancellationToken).ConfigureAwait(false);
             await context.Response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);

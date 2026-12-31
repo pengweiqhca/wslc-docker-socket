@@ -256,8 +256,8 @@ public sealed class WslcCliDefaultScopeTest
         Assert.Equal("created-1", id);
         Assert.True(await engine.StartContainerAsync(id, TestContext.Current.CancellationToken));
         Assert.True(await engine.StopContainerAsync(id, TestContext.Current.CancellationToken));
-        await engine.DeleteContainerAsync(id, true, TestContext.Current.CancellationToken);
-        Assert.Equal(["container", "create", "--name", "demo", "--hostname", "host", "--env", "A=B", "--entrypoint", "/init", "--label", "purpose=test", "--publish", "18080:8080", "docker.io/library/alpine:latest", "echo", "ok"], runner.Commands[0]);
+        await engine.DeleteContainerAsync(id, true, false, TestContext.Current.CancellationToken);
+        Assert.Equal(["container", "create", "--pull", "never", "--name", "demo", "--hostname", "host", "--env", "A=B", "--entrypoint", "/init", "--label", "purpose=test", "--publish", "18080:8080", "docker.io/library/alpine:latest", "echo", "ok"], runner.Commands[0]);
         AssertDefaultScope(runner);
     }
 
@@ -277,7 +277,7 @@ public sealed class WslcCliDefaultScopeTest
             HostConfig = new DockerHostConfig { AutoRemove = true },
         }, TestContext.Current.CancellationToken);
 
-        Assert.Equal(["container", "create", "--rm", "--name", "demo", "docker.io/library/alpine:latest"], runner.Commands[0]);
+        Assert.Equal(["container", "create", "--pull", "never", "--rm", "--name", "demo", "docker.io/library/alpine:latest"], runner.Commands[0]);
         AssertDefaultScope(runner);
     }
 
@@ -391,7 +391,7 @@ public sealed class WslcCliDefaultScopeTest
             HostConfig = new DockerHostConfig { NetworkMode = "demo-net" },
         }, TestContext.Current.CancellationToken);
 
-        Assert.Equal(["container", "create", "--name", "demo", "--network", "demo-net", "docker.io/library/alpine:latest"], runner.Commands[0]);
+        Assert.Equal(["container", "create", "--pull", "never", "--name", "demo", "--network", "demo-net", "docker.io/library/alpine:latest"], runner.Commands[0]);
         AssertDefaultScope(runner);
     }
 
@@ -422,7 +422,7 @@ public sealed class WslcCliDefaultScopeTest
         }, TestContext.Current.CancellationToken);
 
         Assert.Equal(
-            ["container", "create", "--name", "demo", "--network", "demo-net", "--ip", "172.30.0.9", "--network-alias", "db", "docker.io/library/alpine:latest"],
+            ["container", "create", "--pull", "never", "--name", "demo", "--network", "demo-net", "--ip", "172.30.0.9", "--network-alias", "db", "docker.io/library/alpine:latest"],
             runner.Commands[0]);
         AssertDefaultScope(runner);
     }
@@ -546,7 +546,7 @@ public sealed class WslcCliDefaultScopeTest
         using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
         var anonymousAuth = EncodeRegistryAuth("""{"username":"","password":"","serveraddress":"https://index.docker.io/v1/"}""");
 
-        await engine.PullImageAsync(DockerImageReference.Parse("redis"), anonymousAuth, TestContext.Current.CancellationToken);
+        await engine.PullImageAsync(DockerImageReference.Parse("redis"), anonymousAuth, IgnoreProgress, TestContext.Current.CancellationToken);
 
         Assert.Equal(["image", "pull", "docker.io/library/redis:latest"], Assert.Single(runner.Commands));
     }
@@ -558,7 +558,7 @@ public sealed class WslcCliDefaultScopeTest
         using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
         var credentialedAuth = EncodeRegistryAuth("""{"username":"user","password":"secret"}""");
 
-        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.PullImageAsync(DockerImageReference.Parse("redis"), credentialedAuth, TestContext.Current.CancellationToken));
+        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.PullImageAsync(DockerImageReference.Parse("redis"), credentialedAuth, IgnoreProgress, TestContext.Current.CancellationToken));
 
         Assert.Equal(StatusCodes.Status501NotImplemented, exception.StatusCode);
         Assert.Empty(runner.Commands);
@@ -572,7 +572,7 @@ public sealed class WslcCliDefaultScopeTest
         var runner = new RecordingRunner(new WslcCommandResult(string.Empty, string.Empty, 0));
         using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
 
-        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.PullImageAsync(DockerImageReference.Parse("redis"), "not-base64", TestContext.Current.CancellationToken));
+        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.PullImageAsync(DockerImageReference.Parse("redis"), "not-base64", IgnoreProgress, TestContext.Current.CancellationToken));
 
         Assert.Equal(StatusCodes.Status400BadRequest, exception.StatusCode);
         Assert.Empty(runner.Commands);
@@ -583,7 +583,7 @@ public sealed class WslcCliDefaultScopeTest
     {
         var runner = new RecordingRunner(new WslcCommandResult("", "", 0));
         using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.PullImageAsync(DockerImageReference.Parse("alpine"), "sensitive-token", TestContext.Current.CancellationToken));
+        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.PullImageAsync(DockerImageReference.Parse("alpine"), "sensitive-token", IgnoreProgress, TestContext.Current.CancellationToken));
         Assert.Equal(StatusCodes.Status400BadRequest, exception.StatusCode);
         Assert.Empty(runner.Commands);
         Assert.DoesNotContain("sensitive-token", exception.Message, StringComparison.Ordinal);
@@ -635,42 +635,42 @@ public sealed class WslcCliDefaultScopeTest
     }
 
     [Fact]
-    public async Task EventsUsesVerifiedUnqualifiedCliVectorWithSinceAndFilters()
+    public async Task EventsAsksForJsonAndPassesBoundsAndFilters()
     {
-        var runner = new RecordingRunner(
-            new WslcCommandResult(string.Empty, string.Empty, 0),
-            streamLinesAsync: (command, writeLineAsync, ct) =>
-            {
-                Assert.Equal(
-                    ["events", "--since", "1700000000", "--filter", "event=start", "--filter", "type=container"],
-                    command);
-                return Task.CompletedTask;
-            });
+        var runner = new RecordingRunner(new WslcCommandResult(string.Empty, string.Empty, 0));
         using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
         var query = new QueryCollection(new Dictionary<string, StringValues>
         {
             ["since"] = "1700000000",
-            ["filters"] = """{"type":["container"],"event":["start"]}""",
+            ["until"] = "1700000100",
+            ["filters"] = """{"type":["container"],"event":["start"],"label":["a=b"],"volume":["data"]}""",
         });
 
         await engine.StreamEventsAsync(query, (_, _) => ValueTask.CompletedTask, TestContext.Current.CancellationToken);
 
+        Assert.Equal(
+            [
+                "events", "--format", "json", "--since", "1700000000", "--until", "1700000100", "--filter",
+                "event=start", "--filter", "label=a=b", "--filter", "type=container", "--filter", "volume=data",
+            ],
+            Assert.Single(runner.Commands));
         AssertDefaultScope(runner);
     }
 
     [Fact]
-    public async Task EventsParsesWslcTextLinesIntoDockerShapedEvents()
+    public async Task EventsForwardsWslcJsonUnchangedAndSkipsAnythingElse()
     {
+        // Spaces, parentheses, and commas broke the previous parser of wslc's text output.
+        const string json = """{"Action":"exec_create: sh -c echo (hi)","Actor":{"Attributes":{"a.label":"x,y"},"ID":"abc"},"Type":"container"}""";
         var runner = new RecordingRunner(
             new WslcCommandResult(string.Empty, string.Empty, 0),
             streamLinesAsync: async (_, writeLineAsync, ct) =>
             {
-                await writeLineAsync(
-                    "2026-10-08T10:31:08.000000000+08:00 container start 4788142ddfcca2aea6b4e95ce5d588fa34d60d14e3b65237c5bcf69771d97a4f (image=mysql, name=mysql)",
-                    ct);
+                await writeLineAsync("wsl: a warning that is not an event", ct);
+                await writeLineAsync(json, ct);
             });
         using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-        var events = new List<object>();
+        var events = new List<string>();
 
         await engine.StreamEventsAsync(new QueryCollection(), (dockerEvent, _) =>
         {
@@ -678,40 +678,7 @@ public sealed class WslcCliDefaultScopeTest
             return ValueTask.CompletedTask;
         }, TestContext.Current.CancellationToken);
 
-        var dockerEvent = JsonSerializer.SerializeToElement(Assert.Single(events));
-        Assert.Equal("container", dockerEvent.GetProperty("Type").GetString());
-        Assert.Equal("start", dockerEvent.GetProperty("Action").GetString());
-        Assert.Equal("4788142ddfcca2aea6b4e95ce5d588fa34d60d14e3b65237c5bcf69771d97a4f", dockerEvent.GetProperty("Actor").GetProperty("ID").GetString());
-        Assert.Equal("mysql", dockerEvent.GetProperty("Actor").GetProperty("Attributes").GetProperty("image").GetString());
-        Assert.Equal("mysql", dockerEvent.GetProperty("Actor").GetProperty("Attributes").GetProperty("name").GetString());
-        Assert.Equal("start", dockerEvent.GetProperty("status").GetString());
-        Assert.Equal("mysql", dockerEvent.GetProperty("from").GetString());
-        Assert.True(dockerEvent.GetProperty("time").GetInt64() > 0);
-        Assert.True(dockerEvent.GetProperty("timeNano").GetInt64() > 0);
-    }
-
-    [Fact]
-    public async Task EventsSkipsALineItCannotParseInsteadOfFailingTheWholeStream()
-    {
-        var runner = new RecordingRunner(
-            new WslcCommandResult(string.Empty, string.Empty, 0),
-            streamLinesAsync: async (_, writeLineAsync, ct) =>
-            {
-                await writeLineAsync("not a recognizable event line", ct);
-                await writeLineAsync(
-                    "2026-10-08T10:31:08.000000000+08:00 container start abc123 (image=mysql, name=mysql)",
-                    ct);
-            });
-        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-        var events = new List<object>();
-
-        await engine.StreamEventsAsync(new QueryCollection(), (dockerEvent, _) =>
-        {
-            events.Add(dockerEvent);
-            return ValueTask.CompletedTask;
-        }, TestContext.Current.CancellationToken);
-
-        Assert.Single(events);
+        Assert.Equal([json], events);
     }
 
     [Fact]
@@ -721,7 +688,7 @@ public sealed class WslcCliDefaultScopeTest
         using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
         var query = new QueryCollection(new Dictionary<string, StringValues>
         {
-            ["filters"] = """{"label":["foo=bar"]}""",
+            ["filters"] = """{"scope":["local"]}""",
         });
 
         var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.StreamEventsAsync(query,
@@ -732,43 +699,137 @@ public sealed class WslcCliDefaultScopeTest
     }
 
     [Fact]
-    public async Task EventsRejectsUntilBeforeRunningAnyCliCommand()
+    public async Task CreatePassesRestartPolicyCapabilitiesAndMemoryToWslc()
     {
-        var runner = new RecordingRunner(new WslcCommandResult(string.Empty, string.Empty, 0));
+        var runner = CreatedContainerRunner();
         using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-        var query = new QueryCollection(new Dictionary<string, StringValues> { ["until"] = "1700000000" });
 
-        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.StreamEventsAsync(query,
-            (_, _) => ValueTask.CompletedTask, TestContext.Current.CancellationToken));
+        await engine.CreateContainerAsync("demo", new DockerCreateContainerRequest
+        {
+            Image = "alpine",
+            HostConfig = new DockerHostConfig
+            {
+                RestartPolicy = new DockerRestartPolicy { Name = "on-failure", MaximumRetryCount = 3 },
+                CapAdd = ["NET_ADMIN"],
+                CapDrop = ["CHOWN"],
+                Memory = 268_435_456,
+            },
+        }, TestContext.Current.CancellationToken);
 
-        Assert.Equal(StatusCodes.Status501NotImplemented, exception.StatusCode);
-        Assert.Contains("until", exception.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Empty(runner.Commands);
-    }
-
-    [Fact]
-    public void EventLineParsesRfc3339TimestampTypeActionIdAndAttributes()
-    {
-        var parsed = WslcEventLine.TryParse(
-            "2026-10-08T10:34:50.000000000+08:00 network create 4900cb16064f9e2ec5429836dd94f423b59340bc2e33c440a9ebb4bf1ba1f4ab (name=probe-events-net, type=bridge)",
-            out var line);
-
-        Assert.True(parsed);
-        Assert.Equal("network", line.Type);
-        Assert.Equal("create", line.Action);
-        Assert.Equal("4900cb16064f9e2ec5429836dd94f423b59340bc2e33c440a9ebb4bf1ba1f4ab", line.ActorId);
-        Assert.Equal("probe-events-net", line.Attributes["name"]);
-        Assert.Equal("bridge", line.Attributes["type"]);
+        Assert.Equal(
+            [
+                "container", "create", "--pull", "never", "--name", "demo", "--restart", "on-failure:3", "--cap-add", "NET_ADMIN",
+                "--cap-drop", "CHOWN", "--memory", "268435456", "docker.io/library/alpine:latest",
+            ],
+            runner.Commands[0]);
     }
 
     [Theory]
     [InlineData("")]
-    [InlineData("   ")]
-    [InlineData("not a recognizable event line")]
-    [InlineData("not-a-timestamp network create abc123")]
-    [InlineData("2026-10-08T10:34:50.000000000+08:00 network create abc123 (malformed-attribute)")]
-    public void EventLineRejectsUnrecognizedShapesInsteadOfThrowing(string line) =>
-        Assert.False(WslcEventLine.TryParse(line, out _));
+    [InlineData("no")]
+    public async Task CreateWithoutARestartPolicyAddsNoRestartFlag(string name)
+    {
+        var runner = CreatedContainerRunner();
+        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
+
+        await engine.CreateContainerAsync("demo", new DockerCreateContainerRequest
+        {
+            Image = "alpine",
+            HostConfig = new DockerHostConfig { RestartPolicy = new DockerRestartPolicy { Name = name } },
+        }, TestContext.Current.CancellationToken);
+
+        Assert.DoesNotContain("--restart", runner.Commands[0]);
+    }
+
+    [Theory]
+    [InlineData("sometimes", 0, false)]
+    [InlineData("always", 3, false)]
+    [InlineData("on-failure", -1, false)]
+    [InlineData("always", 0, true)]
+    public async Task CreateRejectsAnInvalidRestartPolicyBeforeRunningAnyCliCommand(string name, int retries,
+        bool autoRemove)
+    {
+        var runner = CreatedContainerRunner();
+        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
+
+        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.CreateContainerAsync("demo",
+            new DockerCreateContainerRequest
+            {
+                Image = "alpine",
+                HostConfig = new DockerHostConfig
+                {
+                    AutoRemove = autoRemove,
+                    RestartPolicy = new DockerRestartPolicy { Name = name, MaximumRetryCount = retries },
+                },
+            }, TestContext.Current.CancellationToken));
+
+        Assert.Equal(StatusCodes.Status400BadRequest, exception.StatusCode);
+        Assert.Empty(runner.Commands);
+    }
+
+    [Fact]
+    public async Task DeletingWithVolumesRemovesTheContainersAnonymousVolumes()
+    {
+        var runner = new RecordingRunner(command => command.SequenceEqual(["container", "list", "-a", "--format", "json"])
+            ? new WslcCommandResult("{\"Id\":\"container-1\",\"Name\":\"demo\",\"Image\":\"redis\",\"State\":3}", string.Empty, 0)
+            : new WslcCommandResult(string.Empty, string.Empty, 0));
+        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
+
+        await engine.DeleteContainerAsync("demo", false, true, TestContext.Current.CancellationToken);
+
+        Assert.Equal(["container", "remove", "--volumes", "container-1"], runner.Commands[^1]);
+    }
+
+    [Fact]
+    public async Task NetworkCreateWithIPv6PassesTheNativeSwitch()
+    {
+        var runner = new RecordingRunner(command => command[1] switch
+        {
+            "create" => new WslcCommandResult("v6\n", string.Empty, 0),
+            "list" => new WslcCommandResult("{\"ID\":\"abc\",\"Name\":\"v6\"}", string.Empty, 0),
+            _ => new WslcCommandResult("[{\"Id\":\"abc\",\"Name\":\"v6\"}]", string.Empty, 0),
+        });
+        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
+
+        await engine.CreateNetworkAsync(new DockerCreateNetworkRequest { Name = "v6", EnableIPv6 = true },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(["network", "create", "--ipv6", "v6"], runner.Commands[0]);
+    }
+
+    [Fact]
+    public async Task PullReportsProgressAsItIsDrawnAndExplainsAFailure()
+    {
+        var runner = new RecordingRunner(new WslcCommandResult(string.Empty, string.Empty, 0))
+        {
+            ConsoleLines = async (_, writeLineAsync, ct) =>
+            {
+                await writeLineAsync("latest: Pulling from library/redis", ct);
+                await writeLineAsync("881fc932939e: Downloading [>    ] 48.55kB/3.854MB", ct);
+                await writeLineAsync("unexpected EOF", ct);
+                return 1;
+            },
+        };
+        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
+        var progress = new List<DockerPullProgress>();
+
+        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.PullImageAsync(
+            DockerImageReference.Parse("redis"), string.Empty, (message, _) =>
+            {
+                progress.Add(message);
+                return ValueTask.CompletedTask;
+            }, TestContext.Current.CancellationToken));
+
+        Assert.Equal(["Pulling from library/redis", "Downloading"], progress.Select(message => message.Status));
+        Assert.EndsWith("unexpected EOF", exception.Message, StringComparison.Ordinal);
+    }
+
+    private static ValueTask IgnoreProgress(DockerPullProgress progress, CancellationToken ct) => ValueTask.CompletedTask;
+
+    private static RecordingRunner CreatedContainerRunner() => new(command =>
+        command.Take(2).SequenceEqual(["container", "create"])
+            ? new WslcCommandResult("created-1\n", string.Empty, 0)
+            : new WslcCommandResult("{\"Id\":\"created-1\",\"Name\":\"demo\",\"Image\":\"alpine\",\"State\":1}", string.Empty, 0));
 
     [Fact]
     public async Task ImageCatalogUsesUnqualifiedListAndInspect()
@@ -930,7 +991,7 @@ public sealed class WslcCliDefaultScopeTest
         Assert.DoesNotContain(runner.Commands.SelectMany(command => command), argument => string.Equals(argument, "system", StringComparison.Ordinal));
     }
 
-    private sealed class RecordingRunner(
+    internal sealed class RecordingRunner(
         Func<IReadOnlyList<string>, WslcCommandResult> resultFactory,
         Func<IReadOnlyList<string>, Func<DockerOutputFrame, CancellationToken, ValueTask>, CancellationToken, Task> streamAsync,
         Func<IReadOnlyList<string>, Func<string, CancellationToken, ValueTask>, CancellationToken, Task>? streamLinesAsync = null)
@@ -950,6 +1011,9 @@ public sealed class WslcCliDefaultScopeTest
             : this(resultFactory, (_, _, _) => Task.CompletedTask)
         {
         }
+
+        public Func<IReadOnlyList<string>, Func<string, CancellationToken, ValueTask>, CancellationToken, Task<int>>?
+            ConsoleLines { get; init; }
 
         public List<IReadOnlyList<string>> Commands { get; } = [];
         public List<byte[]> StandardInputs { get; } = [];
@@ -976,6 +1040,13 @@ public sealed class WslcCliDefaultScopeTest
         {
             Commands.Add([.. command]);
             return streamAsync(command, writeFrameAsync, ct);
+        }
+
+        public Task<int> StreamConsoleLinesAsync(IReadOnlyList<string> command,
+            Func<string, CancellationToken, ValueTask> writeLineAsync, CancellationToken ct)
+        {
+            Commands.Add([.. command]);
+            return ConsoleLines is null ? Task.FromResult(0) : ConsoleLines(command, writeLineAsync, ct);
         }
 
         public Task StreamLinesAsync(IReadOnlyList<string> command,

@@ -6,7 +6,7 @@
 > WSLC and this adapter are both experimental. Treat this as a local development tool.
 
 > [!NOTE]
-> Verified against **WSLC 3.0.1** (the first general-availability release). WSLC's CLI output is still changing between releases, so re-verify after upgrading.
+> Verified against **WSLC 3.1.0**. WSLC's CLI output is still changing between releases, so re-verify after upgrading.
 >
 > The service declares Docker API **1.43** (`MinAPIVersion` 1.24) and accepts any `/v{major}.{minor}` prefix, so clients negotiating newer versions (1.44, 1.51, …) still work.
 
@@ -50,7 +50,8 @@ dotnet run --project WslcDockerSocket/WslcDockerSocket.csproj --configuration Re
 - **Docker-shaped listings.** `/containers/json` reports published ports and the container's bridge IP, so UIs like Portainer populate those columns.
 - **Automatic host ports.** A client asking for an ephemeral published port gets a real free port allocated for it.
 - **Live WSLC state.** Volumes, networks, containers, and images are read from WSLC on demand; nothing is cached or invented.
-- **Event stream.** `GET /events` forwards real container and network lifecycle events from `wslc events`.
+- **Event stream.** `GET /events` forwards real lifecycle events from `wslc events`.
+- **Live pull progress.** `docker pull` shows per-layer download and extraction progress.
 - **OpenAPI document** at `/swagger/v1/swagger.json`, with Swagger UI enabled.
 - **Honest failures** for anything WSLC cannot back.
 
@@ -58,7 +59,7 @@ dotnet run --project WslcDockerSocket/WslcDockerSocket.csproj --configuration Re
 
 ## Requirements
 
-- Windows with a working WSLC runtime and `wslc` available on `PATH`. Verified against **WSLC 3.0.1** (`wslc version`); WSLC 2.9.10 and newer are the primary target, and the container listing also still reads the pre-2.9.10 output.
+- Windows with a working WSLC runtime and `wslc` available on `PATH`. Verified against **WSLC 3.1.0** (`wslc version`). `GET /events` needs 3.0.2 or newer; capabilities, IPv6 networks, and the `always` restart policy need 3.0.5; the `on-failure` and `unless-stopped` restart policies need 3.1.0.
 - **To run a published build:** the ASP.NET Core 10 runtime or newer. Release archives are framework-dependent, so they need `Microsoft.AspNetCore.App` installed, not just the base .NET runtime; the app rolls forward across major versions.
 - **To build from source:** .NET SDK 10.0.100 or newer (pinned by `global.json`, `rollForward: latestMinor`).
 - A real WSLC installation for the Testcontainers tests; the unit and HTTP contract tests do not need one.
@@ -75,7 +76,7 @@ dotnet run --project WslcDockerSocket/WslcDockerSocket.csproj --configuration Re
 | `WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP` | `false` | Set `true` to turn off the additional TCP listener on the Hyper-V virtual-switch host IP that WSLC containers can reach. |
 | `WSLC_DOCKER_SOCKET_HYPERV_TCP_ADDRESS` | auto-detected | Overrides Hyper-V host IP detection unless `WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP=true`. |
 | `WSLC_DOCKER_SOCKET_TCP_PORT` | `2375` | TCP port, used only when TCP is enabled. |
-| `WSLC_DOCKER_SOCKET_SESSION` | `wslc-cli-{account}` | WSLC session every command runs in. Set it empty to let wslc pick the session for the current process. |
+| `WSLC_DOCKER_SOCKET_SESSION` | `wslc-cli-{account}` when elevated, otherwise unset | WSLC session every command runs in. Set it empty to let wslc pick the session for the current process. |
 
 Settings can be supplied as environment variables, command-line switches, or an optional `appsettings.user.json` beside the executable, which is reloaded when it changes.
 
@@ -125,16 +126,19 @@ These return a Docker-style `501 Not Implemented` with the reason in the message
 
 | Request | Why it cannot be mapped |
 | --- | --- |
-| `GET /events` with an `until` query parameter | `wslc events --until` does not stop the stream at that time (confirmed: it keeps tailing live events well past it), so a bounded request cannot be honoured faithfully. Without `until` the stream is unbounded, which `wslc events` does support. |
-| `GET /events` with a `label` filter | `wslc events --filter label=...` itself rejects that key with `E_INVALIDARG`; `container`, `event`, `image`, `network`, and `type` are supported. |
+| `GET /events` filters other than `container`, `event`, `image`, `label`, `network`, `type`, and `volume` | They cannot be passed on, and ignoring one would return events the client asked to leave out. |
 | `POST /containers/{id}/resize`, `POST /exec/{id}/resize` | There is no TTY to resize — TTY containers are rejected at create and execs run without one. |
 | `GET /images/{name}/history` | WSLC reports no per-layer build history. Inspect exposes only layer digests, without the per-layer command, size, or timestamp Docker's response requires. |
 | Bind, volume, and tmpfs mounts | Mount semantics are not mapped. |
 | Docker-socket mounts | Unsupported in general; only the sole `/var/run/docker.sock` mount shape is translated to `DOCKER_HOST=tcp://...` unless `WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP=true`. |
 | `host`/`none` network modes, `container:<id>` network sharing | wslc has no equivalent to joining another container's network namespace or opting out of networking entirely. |
 | Attaching to more than one network at container creation, container links (`Links`), IPv6 endpoint addresses | wslc's `container create`/`network connect` take a single `--network`/`--ip`/`--network-alias` set; it has no `--link` equivalent for `container create` and no IPv6 address assignment option. |
-| Attachable or IPv6-enabled custom networks, more than one IPAM config block per network | `wslc network create` has no `--attachable` or `--ipv6` switch, and only a single `--subnet`/`--gateway`/`--ip-range` set. |
-| TTY containers | Not supported. |
+| Attachable custom networks, more than one IPAM config block per network | `wslc network create` has no `--attachable` switch, and only a single `--subnet`/`--gateway`/`--ip-range` set. |
+| TTY containers, and interactive or TTY execs (`docker exec -i`/`-t`) | Not supported. Exec output is collected and returned in one piece, so there is nothing to attach a terminal or input to. |
+| Exec environment variables, working directory, and privileged mode; container `WorkingDir` and `Privileged` | Not mapped. |
+| `Volumes`, `NetworkDisabled`, and `HostConfig` settings such as `ExtraHosts`, `Init`, `SecurityOpt`, `Sysctls`, `Devices`, `GroupAdd`, `ReadonlyRootfs`, `PidMode`, CPU shares/quota/sets, or `PidsLimit` | wslc has no flag for them, and dropping one would start a container that behaves differently from the request. |
+| Exec-form (`CMD`) health checks and `Healthcheck.StartInterval` | wslc only takes a shell command and has no start interval. |
+| `DeviceRequests` other than all GPUs | wslc only has `--gpus all`. |
 | `POST /containers/{id}/attach` | Not implemented, with or without stdin. Use `GET /containers/{id}/logs` for output. |
 | Multiple host bindings per container port, host-IP-specific and IPv6 bindings, protocols other than TCP/UDP | WSLC publishing cannot express them. |
 | Registry credentials | WSLC's `image pull` has no authentication option. |
@@ -150,7 +154,7 @@ Unknown endpoints return Docker's `404` shape with `endpoint not implemented: <m
 
 All state comes from the `wslc` CLI.
 
-**Sessions.** wslc derives its default session name from the account *and* the elevation level, so an elevated process gets a separate `wslc-cli-admin-<account>` session with its own containers. Every command therefore selects a session explicitly, defaulting to `wslc-cli-<account>`, which keeps the adapter on one session whether or not it runs elevated. `--session` is passed before the subcommand, since wslc rejects it afterwards. An unelevated process cannot attach to an elevated session at all: that fails with `ERROR_ELEVATION_REQUIRED`.
+**Sessions.** wslc derives its default session name from the account *and* the elevation level, so an elevated process gets a separate `wslc-cli-admin-<account>` session with its own containers. An elevated adapter therefore selects `wslc-cli-<account>` explicitly, and an unelevated one leaves the choice to wslc, which picks that same session, so both see the same containers. `WSLC_DOCKER_SOCKET_SESSION` overrides either. `--session` is passed before the subcommand, since wslc rejects it afterwards. An unelevated process cannot attach to an elevated session at all: that fails with `ERROR_ELEVATION_REQUIRED`.
 
 Sessions are only ever *selected*, never created: `--session` on a name that does not exist fails with `WSLC_E_SESSION_NOT_FOUND`. A session comes into existence implicitly, created by the first wslc command an account runs without naming one. The `wslc-cli-*` names are reserved for that mechanism — creating one through the `Microsoft.WSL.Containers` SDK fails, so the adapter cannot bring its own session up that way either.
 
@@ -171,6 +175,16 @@ Note that a logon task only helps after logon. An adapter started as a service a
 
 **Container ports and addresses.** `/containers/json` similarly resolves published ports and the bridge IP from one batched `wslc container inspect`, since the list output carries no network address. Single-container lookups and `/info` deliberately use the cheap listing so they never trigger a full inspect sweep.
 
+**Image pull progress.** wslc reports byte counts only when it draws to a terminal; redirected to a pipe it prints bare status lines that arrive when the command exits. `POST /images/create` therefore runs `wslc image pull` on a Windows pseudo console, rebuilds the lines wslc redraws, and streams them as Docker progress messages. A failure before the first message is returned as an HTTP error, a later one as an `errorDetail` message inside the stream.
+
+**Creating from a missing image.** Containers are created with `--pull never`, so a missing image is answered with `404`, as Docker does. `docker run` and `docker create` then pull it themselves, showing progress, and retry.
+
+**Container settings.** The user, domain name, stop signal and timeout, open stdin, and shell-form health check become the matching `wslc container create` flags, as do the restart policy, capabilities, memory, CPUs, shared memory size, ulimits, DNS settings, `PublishAllPorts`, and a request for all GPUs. As in Docker, a restart policy cannot be combined with `AutoRemove`.
+
+**Exec.** An upgraded `POST /exec/{id}/start`, which Docker's CLI sends, is answered with `101` and the multiplexed output; `User` is passed as `--user`. Over the named pipe a client that disconnects stops the command. Over TCP the command runs to its end, because a client with no input half-closes the connection at once.
+
+**Removing volumes.** `DELETE /containers/{id}?v=true` adds `--volumes`, which removes the container's anonymous volumes along with it.
+
 **Archive upload.** `PUT /containers/{id}/archive` streams the raw request body into `wslc container cp - <id>:<path>`. The tar is never extracted on the host or buffered to disk, which avoids both path-traversal exposure and unbounded memory use. Destination paths must be absolute and free of control characters.
 
 **Ephemeral ports.** WSLC requires an explicit nonzero host port, so a Docker request for port `0` or an unspecified host port has a free TCP port allocated before the publish argument is built.
@@ -185,9 +199,9 @@ Note that a logon task only helps after logon. An adapter started as a service a
 
 **Restart.** `POST /containers/{id}/restart` maps straight onto `wslc container restart`, which (like Docker's own restart) stops and starts the container regardless of its current state; Docker's `t` query parameter becomes `--timeout`.
 
-**User-defined networks.** WSLC 3.0 added real `network create`/`connect`/`disconnect` commands, so these are no longer limited to the default bridge network. `POST /networks/create` maps `Driver`, `Internal`, and the first `IPAM.Config` entry's `Subnet`/`Gateway`/`IPRange` onto `wslc network create`'s matching flags. A container can join exactly one additional network at creation time, through either `HostConfig.NetworkMode` (just the name) or `NetworkingConfig.EndpointsConfig` (name plus its `IPAMConfig.IPv4Address` and `Aliases`), both translating to `--network`/`--ip`/`--network-alias` on `container create`. `POST /networks/{id}/connect` and `.../disconnect` map onto the equivalent `wslc network connect`/`disconnect` commands after resolving the network and container by id or name.
+**User-defined networks.** WSLC 3.0 added real `network create`/`connect`/`disconnect` commands, so these are no longer limited to the default bridge network. `POST /networks/create` maps `Driver`, `Internal`, `EnableIPv6`, and the first `IPAM.Config` entry's `Subnet`/`Gateway`/`IPRange` onto `wslc network create`'s matching flags. An IPv6 network usually needs an IPv6 `Subnet`, because WSLC may have no default pool to take one from. A container can join exactly one additional network at creation time, through either `HostConfig.NetworkMode` (just the name) or `NetworkingConfig.EndpointsConfig` (name plus its `IPAMConfig.IPv4Address` and `Aliases`), both translating to `--network`/`--ip`/`--network-alias` on `container create`. `POST /networks/{id}/connect` and `.../disconnect` map onto the equivalent `wslc network connect`/`disconnect` commands after resolving the network and container by id or name.
 
-**Events.** `GET /events` forwards `wslc events`, which WSLC 3.0 also added. Its text lines (`<RFC3339 timestamp> <type> <action> <id> (<key>=<value>, ...)`) are parsed and reshaped into Docker's JSON-lines event format, with both the canonical `Type`/`Action`/`Actor` fields and the legacy `status`/`id`/`from` fields clients may still read. Docker's `since` query parameter is passed straight through to `--since`, since wslc accepts the same Unix-epoch-or-RFC3339 forms Docker's clients send; `filters` becomes repeated `--filter key=value` flags for the keys wslc itself understands (`container`, `event`, `image`, `network`, `type`). `until` is rejected with `501` rather than silently serving an unbounded stream — see the compatibility limits above for why.
+**Events.** `GET /events` forwards `wslc events --format json`, whose documents already have Docker's event shape, one per line. `since` and `until` are passed to `--since` and `--until`, and `filters` becomes repeated `--filter key=value` flags.
 
 ---
 
@@ -196,7 +210,7 @@ Note that a logon task only helps after logon. An adapter started as a service a
 ```pwsh
 dotnet restore WslcDockerSocket.slnx
 dotnet build WslcDockerSocket.slnx --configuration Release --no-restore
-dotnet WslcDockerSocket.Tests/bin/Release/net10.0/WslcDockerSocket.Tests.dll -noLogo -parallelMode none
+dotnet WslcDockerSocket.Tests/bin/Release/net10.0-windows/WslcDockerSocket.Tests.dll -noLogo -parallelMode none
 ```
 
 The suite mixes three kinds of test:
@@ -208,7 +222,7 @@ The suite mixes three kinds of test:
 Run one class at a time with `-class`, for example:
 
 ```pwsh
-dotnet WslcDockerSocket.Tests/bin/Release/net10.0/WslcDockerSocket.Tests.dll -noLogo -parallelMode none -class WslcDockerSocket.Tests.DockerApiContractTest
+dotnet WslcDockerSocket.Tests/bin/Release/net10.0-windows/WslcDockerSocket.Tests.dll -noLogo -parallelMode none -class WslcDockerSocket.Tests.DockerApiContractTest
 ```
 
 Because the tests bind a named pipe, an interrupted run can leave a host process holding it and the next run fails with `address already in use`. Terminate the leftover test host and re-run.
@@ -220,7 +234,7 @@ Because the tests bind a named pipe, an interrupted run can leave a host process
 - Intended for local development and experimentation.
 - The adapter authenticates nothing. Anyone able to reach the pipe or the TCP port has full control over WSLC containers, including creating new ones.
 - Docker API coverage is partial by design; see the limits above.
-- Client UIs will show gaps for data WSLC does not expose. Compose/stack grouping and label-driven views are empty because container labels are not yet reported in listings, and `/events` carries no image-level or volume-level events (WSLC only emits container and network events).
+- Client UIs will show gaps for data WSLC does not expose.
 
 ---
 

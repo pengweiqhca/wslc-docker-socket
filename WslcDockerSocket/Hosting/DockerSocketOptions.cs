@@ -7,7 +7,7 @@ using System.Net;
 internal sealed class DockerSocketOptions
 {
     /// <summary>
-    /// The WSLC session every command runs in. It defaults to the session name wslc derives for the current account, so an elevated adapter stays on the same session as an unelevated one instead of getting the separate <c>wslc-cli-admin-*</c> session wslc picks for an elevated token. Set it empty to let wslc choose the session for the current process.
+    /// The WSLC session every command runs in. Unless configured, it is pinned only for an elevated process, to the session name wslc derives for the account, so that an elevated adapter does not get the separate <c>wslc-cli-admin-*</c> session wslc picks for an elevated token. Set it empty to let wslc choose the session for the current process.
     /// </summary>
     public string? Session { get; init; }
 
@@ -70,7 +70,8 @@ internal sealed class DockerSocketOptions
             EnableTcp = enableTcp,
             DisableHyperVTcp = disableHyperVTcp,
             HyperVTcpAddress = hyperVTcpAddress,
-            Session = IsAdministrator() ? $"wslc-cli-{Environment.UserName}" : null,
+            Session = configuration["WSLC_DOCKER_SOCKET_SESSION"]
+                      ?? (IsAdministrator() ? $"wslc-cli-{Environment.UserName}" : null),
         };
     }
 

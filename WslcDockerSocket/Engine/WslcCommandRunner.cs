@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Text;
+using System.Threading.Channels;
 using WslcDockerSocket.Api;
 using WslcDockerSocket.Streaming;
 
@@ -19,6 +20,13 @@ internal interface IWslcCommandRunner
 
     Task StreamLinesAsync(IReadOnlyList<string> command, Func<string, CancellationToken, ValueTask> writeLineAsync,
         CancellationToken ct);
+
+    /// <summary>
+    /// Runs a command attached to a terminal and reports the lines it draws, including every redraw, which is the
+    /// only way wslc reports transfer progress. Standard output and error arrive merged. Returns the exit code.
+    /// </summary>
+    Task<int> StreamConsoleLinesAsync(IReadOnlyList<string> command,
+        Func<string, CancellationToken, ValueTask> writeLineAsync, CancellationToken ct);
 }
 
 internal readonly record struct WslcCommandResult(string StandardOutput, string StandardError, int ExitCode);
@@ -192,6 +200,85 @@ internal sealed class WslcCommandRunner(string? session = null) : IWslcCommandRu
         {
             throw new DockerApiException(StatusCodes.Status500InternalServerError,
                 $"wslc {string.Join(' ', command)} failed with exit code {process.ExitCode}: {error.Value.Trim()}");
+        }
+    }
+
+    public async Task<int> StreamConsoleLinesAsync(IReadOnlyList<string> command,
+        Func<string, CancellationToken, ValueTask> writeLineAsync, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(writeLineAsync);
+        // A command that draws to a terminal cannot be retried once its output is flowing, so a configured session
+        // is brought up beforehand through the buffered path, which already recovers from a missing one.
+        if (!string.IsNullOrWhiteSpace(session))
+        {
+            await RunAsync(["image", "list", "--format", "json"], ct).ConfigureAwait(false);
+        }
+
+        using var console = StartConsole(BuildArguments(command, session));
+        var lines = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = true,
+        });
+        // The pipe only supports blocking reads, which would otherwise hold a thread pool thread for minutes.
+        var reading = Task.Factory.StartNew(() => ReadConsole(console.Output, lines.Writer), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            await foreach (var line in lines.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                await writeLineAsync(line, ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            // A no-op after a normal exit; on cancellation or a gone client it stops the command.
+            console.Kill();
+            await console.Completion.ConfigureAwait(false);
+            await reading.ConfigureAwait(false);
+        }
+
+        return await console.Completion.ConfigureAwait(false);
+    }
+
+    private static PseudoConsoleProcess StartConsole(IReadOnlyList<string> arguments)
+    {
+        try
+        {
+            return PseudoConsoleProcess.Start([ExecutablePath, .. arguments]);
+        }
+        catch (Win32Exception exception)
+        {
+            throw new DockerApiException(StatusCodes.Status503ServiceUnavailable,
+                $"Unable to start '{ExecutablePath}': {exception.Message}");
+        }
+    }
+
+    private static void ReadConsole(Stream output, ChannelWriter<string> lines)
+    {
+        Exception? failure = null;
+        try
+        {
+            var terminal = new VirtualTerminalLines(line => lines.TryWrite(line));
+            var decoder = Encoding.UTF8.GetDecoder();
+            var bytes = new byte[4096];
+            var characters = new char[Encoding.UTF8.GetMaxCharCount(bytes.Length)];
+            int read;
+            while ((read = output.Read(bytes, 0, bytes.Length)) > 0)
+            {
+                terminal.Write(characters.AsSpan(0, decoder.GetChars(bytes, 0, read, characters, 0)));
+            }
+
+            terminal.Complete();
+        }
+        catch (IOException exception)
+        {
+            failure = exception;
+        }
+        finally
+        {
+            lines.TryComplete(failure);
         }
     }
 

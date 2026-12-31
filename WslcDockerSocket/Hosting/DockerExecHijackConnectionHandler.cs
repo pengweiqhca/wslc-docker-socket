@@ -2,11 +2,13 @@ namespace WslcDockerSocket.Hosting;
 
 using System.Buffers;
 using System.Globalization;
+using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
 using Api;
 using Engine;
 using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Connections.Features;
 using Streaming;
 
 /// <summary>
@@ -21,7 +23,16 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
         var input = connection.Transport.Input;
         while (true)
         {
-            var readResult = await input.ReadAsync(connection.ConnectionClosed).ConfigureAwait(false);
+            ReadResult readResult;
+            try
+            {
+                readResult = await input.ReadAsync(connection.ConnectionClosed).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (connection.ConnectionClosed.IsCancellationRequested)
+            {
+                return; // Closed before it sent a request, which is not an error.
+            }
+
             var buffer = readResult.Buffer;
             var request = TryReadRequest(buffer);
             switch (request.Kind)
@@ -43,11 +54,16 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
                     try
                     {
                         engine.EnsureExecExists(request.ExecId!);
-                        await WriteHijackedExecAsync(connection, request.ExecId!, connection.ConnectionClosed).ConfigureAwait(false);
+                        await WriteHijackedExecAsync(connection, request.ExecId!).ConfigureAwait(false);
                     }
                     catch (DockerApiException exception)
                     {
                         await WriteDockerErrorAsync(connection, exception, connection.ConnectionClosed).ConfigureAwait(false);
+                    }
+                    catch (Exception exception) when (exception is OperationCanceledException or IOException or InvalidOperationException
+                                                      && connection.ConnectionClosed.IsCancellationRequested)
+                    {
+                        // The client went away; there is nobody left to answer.
                     }
                     finally
                     {
@@ -61,23 +77,33 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
         }
     }
 
-    private async Task WriteHijackedExecAsync(ConnectionContext connection, string execId, CancellationToken ct)
+    /// <summary>
+    /// Runs the exec and writes its output up to the end of stream, which is how Docker's clients know it is over.
+    /// </summary>
+    private async Task WriteHijackedExecAsync(ConnectionContext connection, string execId)
     {
-        var output = connection.Transport.Output;
-        await output.WriteAsync(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"u8.ToArray(),
-                ct)
+        // Kestrel ends a named pipe connection with DisconnectNamedPipe, which the client reads as an error rather
+        // than end of stream. Closing the pipe reads as end of stream, so the output is written to the pipe itself,
+        // which guarantees that all of it is in the pipe by the time the pipe is closed.
+        var pipe = connection.Features.Get<IConnectionNamedPipeFeature>()?.NamedPipe;
+        var stream = pipe ?? connection.Transport.Output.AsStream(leaveOpen: true);
+        await stream.WriteAsync(
+                "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"u8.ToArray())
             .ConfigureAwait(false);
-        await output.FlushAsync(ct).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
 
+        // A named pipe only closes when its client is gone, which stops the command. Over TCP a client with no input
+        // closes its sending side at once, which Kestrel cannot tell apart from leaving, so the command runs to its
+        // end there, as Docker lets an exec do anyway.
+        var ct = pipe is null ? CancellationToken.None : connection.ConnectionClosed;
         var frames = await engine.StartExecAsync(execId, ct).ConfigureAwait(false);
-        await using var stream = output.AsStream(leaveOpen: true);
         foreach (var frame in frames)
         {
             await DockerStreams.WriteFrameAsync(stream, frame, ct).ConfigureAwait(false);
         }
 
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
+        if (pipe is not null) await pipe.DisposeAsync().ConfigureAwait(false);
     }
 
     private static async Task WriteDockerErrorAsync(ConnectionContext connection, DockerApiException exception,
