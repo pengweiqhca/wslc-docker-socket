@@ -116,6 +116,70 @@ public sealed class ContainerCreateAndExecTest
         Assert.Equal("No such image: alpine", exception.Message);
     }
 
+    [Fact]
+    public async Task WorkingDirectoryBecomesTheWorkdirFlag()
+    {
+        var command = await CreateAsync(Deserialize("""{"Image":"alpine","WorkingDir":"/srv/a b"}"""));
+
+        Assert.Equal(["container", "create", "--pull", "never", "--name", "demo", "--workdir", "/srv/a b", Image], command);
+    }
+
+    [Theory]
+    [InlineData("""{"Image":"alpine","WorkingDir":"relative"}""", "absolute path")]
+    [InlineData("""{"Image":"alpine","Env":["PATH"]}""", "KEY=value")]
+    public async Task InvalidCreateValuesAreRejectedBeforeAnyCliCommand(string json, string message)
+    {
+        var runner = CreatedContainerRunner();
+        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
+
+        var exception = await Assert.ThrowsAsync<DockerApiException>(() =>
+            engine.CreateContainerAsync("demo", Deserialize(json), TestContext.Current.CancellationToken));
+
+        Assert.Equal(StatusCodes.Status400BadRequest, exception.StatusCode);
+        Assert.Contains(message, exception.Message, StringComparison.Ordinal);
+        Assert.Empty(runner.Commands);
+    }
+
+    [Fact]
+    public async Task ExecPassesUserWorkingDirectoryAndEnvironment()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var runner = RunningContainerRunner();
+        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
+
+        var exec = await engine.CreateExecAsync("demo", new DockerExecCreateRequest
+        {
+            Cmd = ["env"],
+            User = "1000",
+            WorkingDir = "/srv",
+            Env = ["A=1", "B=x=y z", "C="],
+        }, ct);
+        await engine.StartExecAsync(exec.Id, ct);
+
+        Assert.Equal(
+            [
+                "container", "exec", "--user", "1000", "--workdir", "/srv", "--env", "A=1", "--env", "B=x=y z", "--env",
+                "C=", "container-1", "env",
+            ],
+            runner.Commands[^1]);
+    }
+
+    [Theory]
+    [InlineData("SECRET")]
+    [InlineData("=value")]
+    public async Task ExecNeverPassesABareVariableNameToWslc(string variable)
+    {
+        // wslc would copy the value of a bare name from the adapter's own environment into the container.
+        var runner = RunningContainerRunner();
+        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
+
+        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.CreateExecAsync("demo",
+            new DockerExecCreateRequest { Cmd = ["env"], Env = [variable] }, TestContext.Current.CancellationToken));
+
+        Assert.Equal(StatusCodes.Status400BadRequest, exception.StatusCode);
+        Assert.Empty(runner.Commands);
+    }
+
     [Theory]
     [InlineData(true, false, false)]
     [InlineData(false, true, false)]

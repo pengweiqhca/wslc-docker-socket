@@ -92,9 +92,9 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
             .ConfigureAwait(false);
         await stream.FlushAsync().ConfigureAwait(false);
 
-        // A named pipe only closes when its client is gone, which stops the command. Over TCP a client with no input
-        // closes its sending side at once, which Kestrel cannot tell apart from leaving, so the command runs to its
-        // end there, as Docker lets an exec do anyway.
+        // A named pipe only closes when its client is gone, and then the wslc process is released; the command keeps
+        // running in the container, as it does with Docker. Over TCP a client with no input closes its sending side at
+        // once, which Kestrel cannot tell apart from leaving, so wslc is left to finish there.
         var ct = pipe is null ? CancellationToken.None : connection.ConnectionClosed;
         var frames = await engine.StartExecAsync(execId, ct).ConfigureAwait(false);
         foreach (var frame in frames)

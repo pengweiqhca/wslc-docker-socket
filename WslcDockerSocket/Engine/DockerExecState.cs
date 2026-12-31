@@ -3,7 +3,8 @@ namespace WslcDockerSocket.Engine;
 using System.Text;
 
 // This state is transient metadata for one Docker exec request, never container authority.
-internal sealed class DockerExecState(string id, string containerId, IReadOnlyList<string> command, string? user = null)
+internal sealed class DockerExecState(string id, string containerId, IReadOnlyList<string> command,
+    IReadOnlyList<string>? options = null)
 {
     private readonly Lock _sync = new();
     private Task<WslcCommandResult>? _operation;
@@ -26,8 +27,7 @@ internal sealed class DockerExecState(string id, string containerId, IReadOnlyLi
             else
             {
                 Running = true;
-                string[] options = string.IsNullOrEmpty(user) ? [] : ["--user", user];
-                _operation = runner.RunAsync(["container", "exec", .. options, ContainerId, .. Command], ct);
+                _operation = runner.RunAsync(["container", "exec", .. options ?? [], ContainerId, .. Command], ct);
                 operation = _operation;
             }
         }

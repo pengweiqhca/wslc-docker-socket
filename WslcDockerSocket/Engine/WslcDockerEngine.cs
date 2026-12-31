@@ -416,12 +416,6 @@ internal sealed class WslcDockerEngine : IDisposable
             throw new DockerApiException(StatusCodes.Status400BadRequest, "Exec command is required");
         }
 
-        if (request.Env is { Length: > 0 } || !string.IsNullOrWhiteSpace(request.WorkingDir))
-        {
-            throw new DockerApiException(StatusCodes.Status501NotImplemented,
-                "Exec environment variables and working directories are not supported by the WSLC Docker socket yet.");
-        }
-
         // The exec output is collected and sent back multiplexed, so a terminal or an input stream cannot be served.
         if (request.Tty || request.AttachStdin)
         {
@@ -435,19 +429,36 @@ internal sealed class WslcDockerEngine : IDisposable
                 "Privileged execs are not supported by the WSLC Docker socket yet.");
         }
 
+        var options = BuildExecOptions(request);
         var container = await _containerCatalog.ResolveAsync(containerId, ct).ConfigureAwait(false);
         if (container.DockerState != "running")
         {
             throw new DockerApiException(StatusCodes.Status409Conflict, $"Container {container.Id} is not running");
         }
 
-        var exec = new DockerExecState(Guid.NewGuid().ToString("N"), container.Id, request.Cmd, request.User);
+        var exec = new DockerExecState(Guid.NewGuid().ToString("N"), container.Id, request.Cmd, options);
         if (!_execs.TryAdd(exec.Id, exec))
         {
             throw new DockerApiException(StatusCodes.Status500InternalServerError, "Failed to record the exec instance.");
         }
 
         return exec;
+    }
+
+    private static List<string> BuildExecOptions(DockerExecCreateRequest request)
+    {
+        var options = new List<string>();
+        if (!string.IsNullOrEmpty(request.User)) options.AddRange(["--user", request.User]);
+        if (!string.IsNullOrEmpty(request.WorkingDir)) options.AddRange(["--workdir", request.WorkingDir]);
+        foreach (var variable in request.Env ?? []) AddEnvironment(options, variable);
+        return options;
+    }
+
+    private static void AddEnvironment(List<string> command, string variable)
+    {
+        // Never pass a bare name on: wslc would fill in the value from the environment of this process.
+        DockerEnvironment.Parse([variable]);
+        command.AddRange(["--env", variable]);
     }
 
     public void EnsureExecExists(string id)
@@ -579,11 +590,7 @@ internal sealed class WslcDockerEngine : IDisposable
         }
 
         if (!string.IsNullOrWhiteSpace(request.Hostname)) command.AddRange(["--hostname", request.Hostname]);
-        foreach (var environment in request.Env ?? [])
-        {
-            DockerEnvironment.Parse([environment]);
-            command.AddRange(["--env", environment]);
-        }
+        foreach (var variable in request.Env ?? []) AddEnvironment(command, variable);
 
         // A sole Docker-socket bind mount cannot be backed by a real file; the container gets network access to
         // this engine over TCP instead, which is what such containers (e.g. Testcontainers' Ryuk) actually want.
@@ -884,7 +891,6 @@ internal sealed class WslcDockerEngine : IDisposable
     {
         if (request.Tty) throw new DockerApiException(StatusCodes.Status501NotImplemented, "TTY containers are not supported by the WSLC Docker socket yet.");
         if (request.HostConfig?.Privileged == true) throw new DockerApiException(StatusCodes.Status501NotImplemented, "Privileged containers are not supported by the WSLC Docker socket yet.");
-        if (!string.IsNullOrWhiteSpace(request.WorkingDir)) throw new DockerApiException(StatusCodes.Status501NotImplemented, "WorkingDir is not supported by the WSLC Docker socket yet.");
         if (request.ExposedPorts is { Count: > 0 } && request.ExposedPorts.Keys.Any(port => !HasExplicitPortBinding(port, request.HostConfig?.PortBindings))) throw new DockerApiException(StatusCodes.Status501NotImplemented, "ExposedPorts without a matching explicit port binding are not supported by the WSLC Docker socket yet.");
         // "host"/"none" have no WSLC equivalent, and "container:<id>" (sharing another container's network
         // namespace) has no --network argument that maps onto it; a user-defined network name, however, is

@@ -25,6 +25,17 @@ internal static class WslcCreateOptions
     public static void AddTo(List<string> command, DockerCreateContainerRequest request)
     {
         RejectUnsupported(request);
+        if (!string.IsNullOrEmpty(request.WorkingDir))
+        {
+            // wslc refuses a relative path too, but as an unspecified failure instead of a bad request.
+            if (!request.WorkingDir.StartsWith('/'))
+            {
+                throw Invalid($"The working directory '{request.WorkingDir}' is invalid, it needs to be an absolute path.");
+            }
+
+            command.AddRange(["--workdir", request.WorkingDir]);
+        }
+
         AddValue(command, "--user", request.User);
         AddValue(command, "--domainname", request.Domainname);
         AddValue(command, "--stop-signal", request.StopSignal);

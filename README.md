@@ -135,7 +135,8 @@ These return a Docker-style `501 Not Implemented` with the reason in the message
 | Attaching to more than one network at container creation, container links (`Links`), IPv6 endpoint addresses | wslc's `container create`/`network connect` take a single `--network`/`--ip`/`--network-alias` set; it has no `--link` equivalent for `container create` and no IPv6 address assignment option. |
 | Attachable custom networks, more than one IPAM config block per network | `wslc network create` has no `--attachable` switch, and only a single `--subnet`/`--gateway`/`--ip-range` set. |
 | TTY containers, and interactive or TTY execs (`docker exec -i`/`-t`) | Not supported. Exec output is collected and returned in one piece, so there is nothing to attach a terminal or input to. |
-| Exec environment variables, working directory, and privileged mode; container `WorkingDir` and `Privileged` | Not mapped. |
+| Privileged containers and execs | Not mapped. |
+| Environment entries without `=` | Docker uses them to unset a variable, which wslc cannot do. Passing the bare name on would copy the adapter's own value into the container. |
 | `Volumes`, `NetworkDisabled`, and `HostConfig` settings such as `ExtraHosts`, `Init`, `SecurityOpt`, `Sysctls`, `Devices`, `GroupAdd`, `ReadonlyRootfs`, `PidMode`, CPU shares/quota/sets, or `PidsLimit` | wslc has no flag for them, and dropping one would start a container that behaves differently from the request. |
 | Exec-form (`CMD`) health checks and `Healthcheck.StartInterval` | wslc only takes a shell command and has no start interval. |
 | `DeviceRequests` other than all GPUs | wslc only has `--gpus all`. |
@@ -179,9 +180,9 @@ Note that a logon task only helps after logon. An adapter started as a service a
 
 **Creating from a missing image.** Containers are created with `--pull never`, so a missing image is answered with `404`, as Docker does. `docker run` and `docker create` then pull it themselves, showing progress, and retry.
 
-**Container settings.** The user, domain name, stop signal and timeout, open stdin, and shell-form health check become the matching `wslc container create` flags, as do the restart policy, capabilities, memory, CPUs, shared memory size, ulimits, DNS settings, `PublishAllPorts`, and a request for all GPUs. As in Docker, a restart policy cannot be combined with `AutoRemove`.
+**Container settings.** The working directory, user, domain name, stop signal and timeout, open stdin, and shell-form health check become the matching `wslc container create` flags, as do the restart policy, capabilities, memory, CPUs, shared memory size, ulimits, DNS settings, `PublishAllPorts`, and a request for all GPUs. As in Docker, a restart policy cannot be combined with `AutoRemove`.
 
-**Exec.** An upgraded `POST /exec/{id}/start`, which Docker's CLI sends, is answered with `101` and the multiplexed output; `User` is passed as `--user`. Over the named pipe a client that disconnects stops the command. Over TCP the command runs to its end, because a client with no input half-closes the connection at once.
+**Exec.** An upgraded `POST /exec/{id}/start`, which Docker's CLI sends, is answered with `101` and the multiplexed output; `User`, `WorkingDir`, and `Env` are passed as `--user`, `--workdir`, and `--env`. As with Docker, a client that disconnects does not stop the command in the container.
 
 **Removing volumes.** `DELETE /containers/{id}?v=true` adds `--volumes`, which removes the container's anonymous volumes along with it.
 
