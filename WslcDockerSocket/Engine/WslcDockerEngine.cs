@@ -1,19 +1,22 @@
 using System.Buffers.Text;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using WslcDockerSocket.Api;
 using WslcDockerSocket.Api.Contracts;
 using WslcDockerSocket.Hosting;
-using WslcDockerSocket.Streaming;
 
 namespace WslcDockerSocket.Engine;
 
 internal sealed class WslcDockerEngine : IDisposable
 {
     private const string ImageNotFound = "WSLC_E_IMAGE_NOT_FOUND";
-    private static readonly TimeSpan WaitPollInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly string[] AttachParameterNames = ["detachKeys", "logs", "stderr", "stdin", "stdout", "stream"];
+    private static readonly string[] LogParameterNames =
+        ["details", "follow", "since", "stderr", "stdout", "tail", "timestamps", "until"];
     private static readonly JsonElement EmptyJsonObject = JsonDocument.Parse("{}").RootElement.Clone();
     private readonly IWslcCommandRunner _commandRunner;
     private readonly WslcCliContainerCatalog _containerCatalog;
@@ -22,6 +25,8 @@ internal sealed class WslcDockerEngine : IDisposable
     private readonly WslRuntimeDiagnosticsProvider _runtimeDiagnostics;
     private readonly Uri? _dockerSocketMountDockerHost;
     private readonly WslcEngineClient _engineClient;
+    // Fixed for a container's lifetime, so read once; keyed by short id. Holds nothing that a restart would lose.
+    private readonly ConcurrentDictionary<string, ContainerStreams> _containerStreams = new(StringComparer.OrdinalIgnoreCase);
     private int _disposed;
 
     public WslcDockerEngine(DockerSocketMountAdvertisement? mountAdvertisement = null)
@@ -149,7 +154,9 @@ internal sealed class WslcDockerEngine : IDisposable
                 "WSLC created a container but did not return an identifier.");
         }
 
-        return (await _containerCatalog.ResolveAsync(reconciliationKey, ct).ConfigureAwait(false)).Id;
+        var id = (await _containerCatalog.ResolveAsync(reconciliationKey, ct).ConfigureAwait(false)).Id;
+        _containerStreams[ShortId(id)] = new(request.Tty, request.OpenStdin);
+        return id;
     }
 
     public async Task<bool> StartContainerAsync(string id, CancellationToken ct)
@@ -160,8 +167,8 @@ internal sealed class WslcDockerEngine : IDisposable
             return false;
         }
 
+        // Nothing is looked up afterwards: a short-lived container with --rm may already be gone.
         await RunMutationAsync(["container", "start", container.Id], ct).ConfigureAwait(false);
-        await _containerCatalog.ResolveAsync(container.Id, ct).ConfigureAwait(false);
         return true;
     }
 
@@ -214,29 +221,98 @@ internal sealed class WslcDockerEngine : IDisposable
         return await _engineClient.StatArchiveAsync(container.Id, path, ct).ConfigureAwait(false);
     }
 
-    public async Task WaitForContainerAsync(string id, HttpResponse response, CancellationToken ct)
+    public async Task WaitForContainerAsync(string id, string? condition, HttpResponse response, CancellationToken ct)
     {
-        var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
-        while (true)
+        ThrowIfDisposed();
+        if (condition is not (null or "" or "not-running" or "next-exit" or "removed"))
         {
-            var inspect = await _containerCatalog.InspectAsync(container.Id, ct).ConfigureAwait(false);
-            if (!IsContainerRunning(inspect))
-            {
-                if (!TryGetExitCode(inspect, out var exitCode))
-                {
-                    throw new DockerApiException(StatusCodes.Status501NotImplemented,
-                        "WSLC inspect does not provide an exit code required by Docker wait.");
-                }
+            throw new DockerApiException(StatusCodes.Status400BadRequest, $"Invalid wait condition '{condition}'.");
+        }
 
-                // Docker leaves Error out when there is none; its CLI treats any Error object as a failure.
-                await JsonSerializer.SerializeAsync(response.Body, new { StatusCode = exitCode }, DockerJson.Options, ct)
-                    .ConfigureAwait(false);
-                return;
-            }
+        var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
+        using var wait = await _engineClient.WaitContainerAsync(container.Id, condition, ct).ConfigureAwait(false);
+        // `docker run` asks to wait before it starts the container, and starts it only once these headers arrive.
+        response.StatusCode = StatusCodes.Status200OK;
+        response.ContentType = "application/json";
+        await response.Body.FlushAsync(ct).ConfigureAwait(false);
+        var result = await wait.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await result.CopyToAsync(response.Body, ct).ConfigureAwait(false);
+    }
 
-            await Task.Delay(WaitPollInterval, ct).ConfigureAwait(false);
+    public async Task KillContainerAsync(string id, string? signal, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        // A value starting with '-' would be read as another option.
+        if (!string.IsNullOrEmpty(signal)
+            && (signal[0] == '-' || !signal.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '-')))
+        {
+            throw new DockerApiException(StatusCodes.Status400BadRequest, $"Invalid signal: {signal}");
+        }
+
+        var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
+        if (container.DockerState != "running")
+        {
+            throw new DockerApiException(StatusCodes.Status409Conflict, $"Container {container.Id} is not running");
+        }
+
+        string[] options = string.IsNullOrEmpty(signal) ? [] : ["--signal", signal];
+        string[] command = ["container", "kill", .. options, container.Id];
+        var result = await _commandRunner.RunAsync(command, ct).ConfigureAwait(false);
+        if (result.ExitCode == 0) return;
+        if (result.StandardError.Contains("Invalid signal value", StringComparison.Ordinal))
+        {
+            throw new DockerApiException(StatusCodes.Status400BadRequest, $"Invalid signal: {signal}");
+        }
+
+        ThrowMutationFailure(command, result, null);
+    }
+
+    public async Task ResizeContainerAsync(string id, int height, int width, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
+        await _engineClient.ResizeContainerAsync(container.Id, height, width, ct).ConfigureAwait(false);
+    }
+
+    public async Task<EngineAttachment> AttachContainerAsync(string id, IQueryCollection query, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        var stdin = DockerQuery.ReadBoolean(query, "stdin", false);
+        var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
+        var streams = await GetContainerStreamsAsync(container.Id, ct).ConfigureAwait(false);
+        var forwarded = QueryString.Create(query.Where(parameter => AttachParameterNames.Contains(parameter.Key)));
+        var attachment = await _engineClient.AttachContainerAsync(container.Id, forwarded, ct).ConfigureAwait(false);
+        return attachment with { OpenStdin = stdin && streams.OpenStdin, Tty = streams.Tty };
+    }
+
+    /// <summary>Whether a container has a terminal and an input, which wslc's inspect does not report.</summary>
+    private async Task<ContainerStreams> GetContainerStreamsAsync(string containerId, CancellationToken ct)
+    {
+        if (_containerStreams.TryGetValue(ShortId(containerId), out var known)) return known;
+        var inspect = await _engineClient.InspectContainerAsync(containerId, ct).ConfigureAwait(false);
+        var config = inspect.GetProperty("Config");
+        var streams = new ContainerStreams(config.GetProperty("Tty").GetBoolean(),
+            config.GetProperty("OpenStdin").GetBoolean());
+        _containerStreams[ShortId(containerId)] = streams;
+        return streams;
+    }
+
+    /// <summary>Like <see cref="GetContainerStreamsAsync"/>, for requests that must work without the engine.</summary>
+    private async Task<ContainerStreams?> TryGetContainerStreamsAsync(string containerId, CancellationToken ct)
+    {
+        try
+        {
+            return await GetContainerStreamsAsync(containerId, ct).ConfigureAwait(false);
+        }
+        catch (DockerApiException)
+        {
+            return null;
         }
     }
+
+    private static string ShortId(string containerId) => containerId.Length > 12 ? containerId[..12] : containerId;
+
+    private readonly record struct ContainerStreams(bool Tty, bool OpenStdin);
 
     public async Task DeleteContainerAsync(string id, bool force, bool removeVolumes, CancellationToken ct)
     {
@@ -255,9 +331,31 @@ internal sealed class WslcDockerEngine : IDisposable
 
         command.Add(container.Id);
         await RunMutationAsync(command, ct).ConfigureAwait(false);
+        _containerStreams.TryRemove(ShortId(container.Id), out _);
     }
 
-    public Task<JsonElement> InspectContainerAsync(string id, CancellationToken ct) => _containerCatalog.InspectAsync(id, ct);
+    public async Task<JsonElement> InspectContainerAsync(string id, CancellationToken ct)
+    {
+        var inspect = await _containerCatalog.InspectAsync(id, ct).ConfigureAwait(false);
+        // Docker's CLI reads these to decide how to attach and how to print logs.
+        if (await TryGetContainerStreamsAsync(ReadString(inspect, "Id")!, ct).ConfigureAwait(false) is not { } streams
+            || JsonObject.Create(inspect) is not { } node || node["Config"] is not JsonObject config)
+        {
+            return inspect;
+        }
+
+        config["Tty"] = streams.Tty;
+        config["OpenStdin"] = streams.OpenStdin;
+        return JsonSerializer.SerializeToElement(node);
+    }
+
+    public async Task<HttpResponseMessage> DownloadArchiveAsync(string id, string path, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        ValidateArchiveDestinationPath(path);
+        var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
+        return await _engineClient.DownloadArchiveAsync(container.Id, path, ct).ConfigureAwait(false);
+    }
 
     public async Task<object> ListVolumesAsync(IQueryCollection query, CancellationToken ct) => new
     {
@@ -441,8 +539,13 @@ internal sealed class WslcDockerEngine : IDisposable
     public Task<HttpResponseMessage> StartExecAsync(string id, DockerExecStartRequest request, CancellationToken ct) =>
         _engineClient.StartExecAsync(RequireExecId(id), request, ct);
 
-    public Task<ExecAttachment> AttachExecAsync(string id, DockerExecStartRequest request, CancellationToken ct) =>
-        _engineClient.AttachExecAsync(RequireExecId(id), request, ct);
+    public async Task<EngineAttachment> AttachExecAsync(string id, DockerExecStartRequest request, CancellationToken ct)
+    {
+        var exec = await _engineClient.InspectExecAsync(RequireExecId(id), ct).ConfigureAwait(false);
+        var openStdin = exec.TryGetProperty("OpenStdin", out var value) && value.ValueKind == JsonValueKind.True;
+        var attachment = await _engineClient.AttachExecAsync(id, request, ct).ConfigureAwait(false);
+        return attachment with { OpenStdin = openStdin, Tty = request.Tty };
+    }
 
     /// <summary>
     /// An exec id goes into the path of an engine request, so nothing but the engine's own id shape may pass: a
@@ -463,12 +566,12 @@ internal sealed class WslcDockerEngine : IDisposable
         command.AddRange(["--env", variable]);
     }
 
-    public async Task StreamLogsAsync(string id, Func<DockerOutputFrame, CancellationToken, ValueTask> writeFrameAsync, CancellationToken ct)
+    public async Task<HttpResponseMessage> GetLogsAsync(string id, IQueryCollection query, CancellationToken ct)
     {
         ThrowIfDisposed();
-        ArgumentNullException.ThrowIfNull(writeFrameAsync);
         var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
-        await _commandRunner.StreamAsync(["container", "logs", "--follow", container.Id], writeFrameAsync, ct).ConfigureAwait(false);
+        var forwarded = QueryString.Create(query.Where(parameter => LogParameterNames.Contains(parameter.Key)));
+        return await _engineClient.LogsAsync(container.Id, forwarded, ct).ConfigureAwait(false);
     }
 
     private static readonly string[] SupportedEventFilterNames =
@@ -516,26 +619,6 @@ internal sealed class WslcDockerEngine : IDisposable
         }
 
         return command;
-    }
-
-    public async Task<IReadOnlyList<DockerOutputFrame>> GetLogsAsync(string id, bool follow, CancellationToken ct)
-    {
-        var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
-        var command = new List<string> { "container", "logs" };
-        if (follow)
-        {
-            command.Add("--follow");
-        }
-
-        command.Add(container.Id);
-        var result = await _commandRunner.RunAsync(command, ct).ConfigureAwait(false);
-        if (result.ExitCode != 0)
-        {
-            ThrowMutationFailure(command, result, null);
-        }
-
-        return DockerStreams.FromStdoutAndStderr(Encoding.UTF8.GetBytes(result.StandardOutput),
-            Encoding.UTF8.GetBytes(result.StandardError));
     }
 
     public void Dispose()
@@ -629,29 +712,6 @@ internal sealed class WslcDockerEngine : IDisposable
         }
 
         return trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault();
-    }
-
-    private static bool IsContainerRunning(JsonElement inspect)
-    {
-        if (inspect.TryGetProperty("State", out var state))
-        {
-            if (state.ValueKind == JsonValueKind.String) return state.GetString()?.Equals("running", StringComparison.OrdinalIgnoreCase) == true;
-            if (state.ValueKind == JsonValueKind.Object)
-            {
-                if (state.TryGetProperty("Running", out var running) && running.ValueKind is JsonValueKind.True or JsonValueKind.False) return running.GetBoolean();
-                if (state.TryGetProperty("Status", out var status) && status.ValueKind == JsonValueKind.String) return status.GetString()?.Equals("running", StringComparison.OrdinalIgnoreCase) == true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool TryGetExitCode(JsonElement inspect, out int exitCode)
-    {
-        exitCode = default;
-        if (!inspect.TryGetProperty("State", out var state) || state.ValueKind != JsonValueKind.Object
-            || !state.TryGetProperty("ExitCode", out var value)) return false;
-        return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out exitCode);
     }
 
     private static JsonElement Detail(WslcCatalogContainer container,
@@ -856,7 +916,6 @@ internal sealed class WslcDockerEngine : IDisposable
 
     private static void RejectUnsupportedConfiguration(DockerCreateContainerRequest request, Uri? dockerSocketMountDockerHost)
     {
-        if (request.Tty) throw new DockerApiException(StatusCodes.Status501NotImplemented, "TTY containers are not supported by the WSLC Docker socket yet.");
         if (request.HostConfig?.Privileged == true) throw new DockerApiException(StatusCodes.Status501NotImplemented, "Privileged containers are not supported by the WSLC Docker socket yet.");
         if (request.ExposedPorts is { Count: > 0 } && request.ExposedPorts.Keys.Any(port => !HasExplicitPortBinding(port, request.HostConfig?.PortBindings))) throw new DockerApiException(StatusCodes.Status501NotImplemented, "ExposedPorts without a matching explicit port binding are not supported by the WSLC Docker socket yet.");
         // "host"/"none" have no WSLC equivalent, and "container:<id>" (sharing another container's network

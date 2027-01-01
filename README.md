@@ -44,7 +44,8 @@ dotnet run --project WslcDockerSocket/WslcDockerSocket.csproj --configuration Re
 ## Key Features
 
 - **Drop-in pipe name.** Listens on Docker's conventional named pipe by default; loopback TCP is opt-in.
-- **Container lifecycle.** Create, start, stop, restart, wait, delete, list, inspect, logs, exec, and archive upload.
+- **Container lifecycle.** Create, start, stop, restart, kill, wait, delete, list, inspect, logs, exec, and copying files in and out.
+- **Foreground containers.** `docker run`, `docker run -it`, `docker attach`, and `docker start -ai` work as they do against dockerd.
 - **Interactive exec.** `docker exec -it` works as it does against dockerd, with resizing and detach keys.
 - **User-defined networks.** Create, connect, disconnect, and delete networks beyond the default bridge.
 - **Real image metadata.** Image listings report exact byte sizes and creation timestamps, not WSLC's rounded display text.
@@ -112,7 +113,7 @@ Available on both unversioned and `/v{major}.{minor}` paths:
 | --- | --- |
 | System | `GET/HEAD /_ping`, `GET /version`, `GET /info`, `GET /events` |
 | Images | `GET /images/json`, `GET /images/{name}/json`, `POST /images/create` |
-| Containers | `POST /containers/create`, `.../start`, `.../stop`, `.../restart`, `.../wait`, `GET /containers/json`, `GET /containers/{id}/json`, `GET /containers/{id}/logs`, `HEAD`/`PUT /containers/{id}/archive`, `DELETE /containers/{id}` |
+| Containers | `POST /containers/create`, `.../start`, `.../stop`, `.../restart`, `.../kill`, `.../wait`, `.../attach`, `.../resize`, `GET /containers/json`, `GET /containers/{id}/json`, `GET /containers/{id}/logs`, `HEAD`/`GET`/`PUT /containers/{id}/archive`, `DELETE /containers/{id}` |
 | Exec | `POST /containers/{id}/exec`, `POST /exec/{id}/start`, `POST /exec/{id}/resize`, `GET /exec/{id}/json` |
 | Volumes | `GET /volumes`, `GET /volumes/{name}` |
 | Networks | `GET /networks`, `GET /networks/{id}`, `POST /networks/create`, `POST /networks/{id}/connect`, `POST /networks/{id}/disconnect`, `DELETE /networks/{id}` |
@@ -128,23 +129,20 @@ These return a Docker-style `501 Not Implemented` with the reason in the message
 | Request | Why it cannot be mapped |
 | --- | --- |
 | `GET /events` filters other than `container`, `event`, `image`, `label`, `network`, `type`, and `volume` | They cannot be passed on, and ignoring one would return events the client asked to leave out. |
-| `POST /containers/{id}/resize` | There is no TTY to resize, because TTY containers are rejected at create. |
 | `GET /images/{name}/history` | WSLC reports no per-layer build history. Inspect exposes only layer digests, without the per-layer command, size, or timestamp Docker's response requires. |
 | Bind, volume, and tmpfs mounts | Mount semantics are not mapped. |
 | Docker-socket mounts | Unsupported in general; only the sole `/var/run/docker.sock` mount shape is translated to `DOCKER_HOST=tcp://...` unless `WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP=true`. |
 | `host`/`none` network modes, `container:<id>` network sharing | wslc has no equivalent to joining another container's network namespace or opting out of networking entirely. |
 | Attaching to more than one network at container creation, container links (`Links`), IPv6 endpoint addresses | wslc's `container create`/`network connect` take a single `--network`/`--ip`/`--network-alias` set; it has no `--link` equivalent for `container create` and no IPv6 address assignment option. |
 | Attachable custom networks, more than one IPAM config block per network | `wslc network create` has no `--attachable` switch, and only a single `--subnet`/`--gateway`/`--ip-range` set. |
-| TTY containers (`docker run -t`) | Not supported. |
 | Privileged containers and execs | Not mapped. |
 | Environment entries without `=` at container creation | Docker uses them to unset a variable, which wslc cannot do. Passing the bare name on would copy the adapter's own value into the container. |
 | `Volumes`, `NetworkDisabled`, and `HostConfig` settings such as `ExtraHosts`, `Init`, `SecurityOpt`, `Sysctls`, `Devices`, `GroupAdd`, `ReadonlyRootfs`, `PidMode`, CPU shares/quota/sets, or `PidsLimit` | wslc has no flag for them, and dropping one would start a container that behaves differently from the request. |
 | Exec-form (`CMD`) health checks and `Healthcheck.StartInterval` | wslc only takes a shell command and has no start interval. |
 | `DeviceRequests` other than all GPUs | wslc only has `--gpus all`. |
-| `POST /containers/{id}/attach` | Not implemented, with or without stdin. Use `GET /containers/{id}/logs` for output. |
+| `POST /containers/{id}/attach` without a connection upgrade, and `.../attach/ws` | Only the upgraded attach that Docker's CLI and SDKs send is served. |
 | Multiple host bindings per container port, host-IP-specific and IPv6 bindings, protocols other than TCP/UDP | WSLC publishing cannot express them. |
 | Registry credentials | WSLC's `image pull` has no authentication option. |
-| `GET /containers/{id}/archive` (copying out of a container) | Not implemented. |
 
 Registry auth is classified locally before any CLI call: an anonymous envelope (absent, literal `null`, or JSON whose credential fields are all empty) is accepted for pulls; a malformed value is rejected with `400`; username/password and identity/registry tokens are rejected with `501` and are never logged or forwarded.
 
@@ -154,7 +152,7 @@ Unknown endpoints return Docker's `404` shape with `endpoint not implemented: <m
 
 ## How it maps onto WSLC
 
-All state comes from the `wslc` CLI. Exec and archive upload go past it, to the dockerd inside the session.
+All state comes from the `wslc` CLI. Where wslc has no command for something, or its command cannot serve it, the request goes to the dockerd inside the session: logs, exec, attach, wait, terminal resizing, and copying files in and out.
 
 **Sessions.** wslc derives its default session name from the account *and* the elevation level, so an elevated process gets a separate `wslc-cli-admin-<account>` session with its own containers. An elevated adapter therefore selects `wslc-cli-<account>` explicitly, and an unelevated one leaves the choice to wslc, which picks that same session, so both see the same containers. `WSLC_DOCKER_SOCKET_SESSION` overrides either. `--session` is passed before the subcommand, since wslc rejects it afterwards. An unelevated process cannot attach to an elevated session at all: that fails with `ERROR_ELEVATION_REQUIRED`.
 
@@ -183,16 +181,22 @@ Note that a logon task only helps after logon. An adapter started as a service a
 
 **Container settings.** The working directory, user, domain name, stop signal and timeout, open stdin, and shell-form health check become the matching `wslc container create` flags, as do the restart policy, capabilities, memory, CPUs, shared memory size, ulimits, DNS settings, `PublishAllPorts`, and a request for all GPUs. As in Docker, a restart policy cannot be combined with `AutoRemove`.
 
-**Exec.** `wslc container exec` cannot serve an interactive exec over pipes, so the exec endpoints talk to the dockerd inside the WSLC session too. Each connection to it is a `wslc system session run docker system dial-stdio` process. The container is resolved through wslc first, only the documented exec fields are passed on, privileged execs are rejected, and only an id of the engine's own shape is put into a request path. An upgraded `POST /exec/{id}/start` is relayed byte for byte in both directions, so terminals, input, resizing, detach keys, and exit codes behave as with dockerd. As with Docker, a client that disconnects does not stop the command in the container.
+**Reaching dockerd.** Each connection to the dockerd inside the WSLC session is a `wslc system session run docker system dial-stdio` process. The container is resolved through wslc first, so only containers wslc knows are served, and only known fields and parameters are passed on. Containers are still created, started, stopped, killed, and removed through wslc, which owns their published ports.
 
 > [!NOTE]
-> WSLC does not document access to its dockerd. A release that drops the session's `docker` CLI or `system session run` would break exec and archive upload, and nothing else.
+> WSLC does not document access to its dockerd. A release that drops the session's `docker` CLI or `system session run` would break logs, exec, attach, wait, resizing, and file copying. Listing, inspect, and the container lifecycle would keep working.
+
+**Exec and attach.** An upgraded `POST /exec/{id}/start` or `POST /containers/{id}/attach` is relayed byte for byte in both directions, so terminals, input, resizing, detach keys, and exit codes behave as with dockerd. Privileged execs are rejected, and only an id of the engine's own shape is put into a request path. As with Docker, a client that disconnects does not stop the process in the container.
+
+**Terminals.** `Tty` becomes `container create --tty`. wslc's inspect omits `Tty` and `OpenStdin`, which Docker's clients read to decide how to attach and print, so both are added from dockerd.
+
+**Wait and signals.** `POST /containers/{id}/wait` is forwarded with its `condition`. `docker run` waits before it starts the container, so the response headers are sent at once and the exit code follows. `POST /containers/{id}/kill` maps to `wslc container kill --signal`, which is also how `docker run` passes Ctrl+C on to a container without a terminal.
 
 **Named pipe.** The pipe is created in message mode, as dockerd's is. Over a named pipe Docker's clients signal the end of their input with an empty message, without which `docker exec -i` would never see its input end.
 
 **Removing volumes.** `DELETE /containers/{id}?v=true` adds `--volumes`, which removes the container's anonymous volumes along with it.
 
-**Archive upload.** `wslc container cp -` cuts off an archive that arrives through a pipe, so `PUT /containers/{id}/archive` is forwarded to the dockerd inside the session, together with `noOverwriteDirNonDir` and `copyUIDGID`; `HEAD` on the same path, which `docker cp` asks first, is forwarded too. The tar is streamed, never extracted on the host or buffered to disk, and has no size limit. Destination paths must be absolute and free of control characters.
+**Archive upload.** `wslc container cp -` cuts off an archive that arrives through a pipe, so `PUT /containers/{id}/archive` is forwarded to the dockerd inside the session, together with `noOverwriteDirNonDir` and `copyUIDGID`; `HEAD` on the same path, which `docker cp` asks first, is forwarded too. The tar is streamed, never extracted on the host or buffered to disk, and has no size limit. `GET` on the path copies out of the container the same way. Paths must be absolute and free of control characters.
 
 **Ephemeral ports.** WSLC requires an explicit nonzero host port, so a Docker request for port `0` or an unspecified host port has a free TCP port allocated before the publish argument is built.
 
@@ -200,7 +204,7 @@ Note that a logon task only helps after logon. An adapter started as a service a
 
 **AutoRemove.** `HostConfig.AutoRemove` maps to `container create --rm`. WSLC may remove the container promptly once its init process exits, after which inspect, logs, wait, and delete can return `404`. Clients needing post-exit state must set `AutoRemove` to `false`.
 
-**Streaming boundaries.** Container output uses Docker's raw multiplexed stream. `GET /containers/{id}/logs` is the supported output path: it honours `stdout` and `stderr`, and with `follow=1` it forwards `wslc container logs --follow` as a chunked raw stream. Exec input and output are streamed live. Output subscriptions are bounded; a consumer that cannot keep up is disconnected rather than letting memory grow.
+**Logs and streaming.** `GET /containers/{id}/logs` is forwarded to dockerd, which keeps the logs, so `tail`, `since` and `until` down to the nanosecond, `timestamps`, `details`, `follow`, and the order of stdout and stderr behave as Docker's do; `wslc container logs` drops the fraction of a time bound. Container output uses Docker's raw multiplexed stream, unless the container has a terminal. Logs, exec, and attach are all streamed live.
 
 **Lifecycle ownership.** Containers remain WSLC workloads after the adapter stops. Shutdown releases the adapter's own handles without deleting containers or terminating a WSLC session, so it can run as a long-lived management endpoint rather than only as a test helper.
 

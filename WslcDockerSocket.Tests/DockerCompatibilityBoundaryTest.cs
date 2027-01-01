@@ -3,7 +3,6 @@ using Microsoft.Extensions.Primitives;
 using WslcDockerSocket.Api;
 using WslcDockerSocket.Api.Contracts;
 using WslcDockerSocket.Engine;
-using WslcDockerSocket.Streaming;
 
 namespace WslcDockerSocket.Tests;
 
@@ -39,28 +38,6 @@ public sealed class DockerCompatibilityBoundaryTest
 
         Assert.Equal(StatusCodes.Status501NotImplemented, exception.StatusCode);
         Assert.Contains("Multiple host bindings", exception.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task AttachSnapshotCanExceedLiveSubscriberQueueWithoutTruncation()
-    {
-        var output = new DockerOutputBuffer();
-        for (var index = 0; index < 200; index++)
-        {
-            output.Append(DockerStreamType.Stdout, [(byte)index]);
-        }
-
-        using var subscription = output.Subscribe(includeSnapshot: true, includeStdout: true, includeStderr: true);
-        output.Append(DockerStreamType.Stdout, [200]);
-        output.Complete();
-
-        var frames = new List<DockerOutputFrame>();
-        await foreach (var frame in subscription.Reader.ReadAllAsync(TestContext.Current.CancellationToken))
-        {
-            frames.Add(frame);
-        }
-
-        Assert.Equal(201, frames.Count);
     }
 
     [Fact]

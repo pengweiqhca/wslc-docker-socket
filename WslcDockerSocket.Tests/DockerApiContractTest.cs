@@ -38,7 +38,6 @@ public sealed class DockerApiContractTest(IHttpClientFactory factory)
     [Theory]
     [InlineData("Binds", "Bind mounts")]
     [InlineData("NetworkMode", "Network mode 'host' is not supported")]
-    [InlineData("Tty", "TTY containers")]
     public async Task CreateWithUnsupportedOptionFailsFastInsteadOfClaimingSupport(string option, string message)
     {
         var ct = TestContext.Current.CancellationToken;
@@ -46,7 +45,6 @@ public sealed class DockerApiContractTest(IHttpClientFactory factory)
         {
             "Binds" => new { Image = "alpine:3.20.3", HostConfig = new { Binds = new[] { "C:/host:/container" } } },
             "NetworkMode" => new { Image = "alpine:3.20.3", HostConfig = new { NetworkMode = "host" } },
-            "Tty" => new { Image = "alpine:3.20.3", Tty = true },
             _ => throw new ArgumentOutOfRangeException(nameof(option), option, null),
         };
         using var response = await _client.PostAsync("/v1.43/containers/create", JsonContent.Create(body), ct);
@@ -113,13 +111,13 @@ public sealed class DockerApiContractTest(IHttpClientFactory factory)
     }
 
     [Fact]
-    public async Task AttachWithStdinFailsFastBeforeLookingUpContainer()
+    public async Task AttachWithoutAConnectionUpgradeIsNotSupported()
     {
         var ct = TestContext.Current.CancellationToken;
         using var response = await _client.PostAsync("/v1.43/containers/not-created/attach?stdin=1", null, ct);
 
         Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
-        await AssertDockerErrorAsync(response, "Attach stdin", ct);
+        await AssertDockerErrorAsync(response, "without a connection upgrade", ct);
     }
 
     [Fact]
@@ -161,25 +159,16 @@ public sealed class DockerApiContractTest(IHttpClientFactory factory)
     }
 
     [Theory]
-    [InlineData("/v1.43/containers/id/resize?h=40&w=120")]
-    [InlineData("/containers/id/resize?h=40&w=120")]
-    public async Task TtyResizeReportsThatNoTtyExistsInsteadOfAnUnknownEndpoint(string path)
+    [InlineData("/v1.43/containers/not-created/resize?h=40&w=120")]
+    [InlineData("/v1.43/containers/not-created/wait?condition=next-exit")]
+    [InlineData("/v1.43/containers/not-created/kill?signal=SIGINT")]
+    public async Task ActingOnAMissingContainerReportsThatItDoesNotExist(string path)
     {
         var ct = TestContext.Current.CancellationToken;
         using var response = await _client.PostAsync(path, null, ct);
 
-        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
-        await AssertDockerErrorAsync(response, "TTY resize is not supported", ct);
-    }
-
-    [Fact]
-    public async Task EventStreamWithAnUnsupportedFilterFailsFastInsteadOfSilentlyIgnoringIt()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        using var response = await _client.GetAsync("""/v1.54/events?filters={"scope":["local"]}""", ct);
-
-        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
-        await AssertDockerErrorAsync(response, "'scope' filter", ct);
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        await AssertDockerErrorAsync(response, "No such container: not-created", ct);
     }
 
     [Theory]

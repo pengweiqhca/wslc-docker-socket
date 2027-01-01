@@ -35,12 +35,12 @@ builder.Services.AddSingleton(hyperVTcpAddress is null
     : new DockerSocketMountAdvertisement(new Uri($"tcp://{hyperVTcpAddress}:{socketOptions.TcpPort}")));
 
 builder.Services.AddSingleton<IConfigureOptions<KestrelServerOptions>>(provider =>
-    new ConfigureNamedOptions<KestrelServerOptions, DockerExecHijackConnectionHandler>(null,
-        provider.GetRequiredService<DockerExecHijackConnectionHandler>(),
-        (options, execHijackHandler) =>
+    new ConfigureNamedOptions<KestrelServerOptions, DockerHijackConnectionHandler>(null,
+        provider.GetRequiredService<DockerHijackConnectionHandler>(),
+        (options, hijackHandler) =>
         {
             void Configure(ListenOptions listener) =>
-                listener.Use(next => connection => execHijackHandler.HandleAsync(connection, next));
+                listener.Use(next => connection => hijackHandler.HandleAsync(connection, next));
 
             if (socketOptions.EnableTcp) options.ListenLocalhost(socketOptions.TcpPort, Configure);
             if (hyperVTcpAddress is not null) options.Listen(new IPEndPoint(hyperVTcpAddress, socketOptions.TcpPort), Configure);
@@ -76,7 +76,7 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 });
 builder.Services.AddSingleton(provider => new WslcDockerEngine(new WslcCommandRunner(socketOptions.Session),
     new WslRuntimeDiagnosticsProvider(), provider.GetRequiredService<DockerSocketMountAdvertisement>()));
-builder.Services.AddSingleton<DockerExecHijackConnectionHandler>();
+builder.Services.AddSingleton<DockerHijackConnectionHandler>();
 
 #if DEBUG
 builder.Services.AddEndpointsApiExplorer();

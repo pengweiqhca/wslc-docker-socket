@@ -5,16 +5,12 @@ using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading.Channels;
 using WslcDockerSocket.Api;
-using WslcDockerSocket.Streaming;
 
 namespace WslcDockerSocket.Engine;
 
 internal interface IWslcCommandRunner
 {
     Task<WslcCommandResult> RunAsync(IReadOnlyList<string> command, CancellationToken ct);
-
-    Task StreamAsync(IReadOnlyList<string> command, Func<DockerOutputFrame, CancellationToken, ValueTask> writeFrameAsync,
-        CancellationToken ct);
 
     Task StreamLinesAsync(IReadOnlyList<string> command, Func<string, CancellationToken, ValueTask> writeLineAsync,
         CancellationToken ct);
@@ -41,7 +37,6 @@ internal sealed class WslcCommandRunner(string? session = null) : IWslcCommandRu
     // wslc reports a missing session by name; it selects an existing session and never creates one.
     private const string SessionNotFound = "WSLC_E_SESSION_NOT_FOUND";
     private const int MaximumOutputCharacters = 16 * 1024 * 1024;
-    private const int StreamingBufferBytes = 81920;
 
     public async Task<WslcCommandResult> RunAsync(IReadOnlyList<string> command, CancellationToken ct)
     {
@@ -92,44 +87,8 @@ internal sealed class WslcCommandRunner(string? session = null) : IWslcCommandRu
         }
     }
 
-    public async Task StreamAsync(IReadOnlyList<string> command,
-        Func<DockerOutputFrame, CancellationToken, ValueTask> writeFrameAsync, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(command);
-        ArgumentNullException.ThrowIfNull(writeFrameAsync);
-        using var process = Start(BuildArguments(command, session));
-        using var writeGate = new SemaphoreSlim(1, 1);
-        var forwardingFailure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var standardOutput = PumpAsync(process.StandardOutput.BaseStream, DockerStreamType.Stdout, writeFrameAsync,
-            writeGate, forwardingFailure, ct);
-        var standardError = PumpAsync(process.StandardError.BaseStream, DockerStreamType.Stderr, writeFrameAsync,
-            writeGate, forwardingFailure, ct);
-        var processExited = process.WaitForExitAsync(CancellationToken.None);
-        var cancellation = Task.Delay(Timeout.InfiniteTimeSpan, ct);
-
-        if (await Task.WhenAny(processExited, forwardingFailure.Task, cancellation).ConfigureAwait(false) != processExited)
-        {
-            Kill(process);
-        }
-
-        await processExited.ConfigureAwait(false);
-        await Task.WhenAll(standardOutput, standardError).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        if (forwardingFailure.Task.IsCompleted)
-        {
-            ExceptionDispatchInfo.Capture(await forwardingFailure.Task.ConfigureAwait(false)).Throw();
-        }
-
-        if (process.ExitCode != 0)
-        {
-            throw new DockerApiException(StatusCodes.Status500InternalServerError,
-                $"wslc {string.Join(' ', command)} failed with exit code {process.ExitCode}.");
-        }
-    }
-
     /// <summary>
-    /// Streams a long-running command line by line (e.g. <c>wslc events</c>), instead of the raw byte chunks
-    /// <see cref="StreamAsync"/> hands to Docker's stream-multiplex frames. Lines are well-formed structured
+    /// Streams a long-running command line by line (e.g. <c>wslc events</c>). Lines are well-formed structured
     /// text here, so splitting on them up front — rather than leaving partial-line reassembly to the caller —
     /// keeps the line-oriented shape out of the engine layer.
     /// </summary>
@@ -294,63 +253,6 @@ internal sealed class WslcCommandRunner(string? session = null) : IWslcCommandRu
                 catch (Exception exception)
                 {
                     forwardingFailure.TrySetResult(exception);
-                }
-            }
-        }
-        catch (Exception) when (ct.IsCancellationRequested || forwardingFailure.Task.IsCompleted)
-        {
-            // Killing the child while cancelling can close its pipes while this pump drains them.
-        }
-        catch (Exception exception)
-        {
-            forwardingFailure.TrySetResult(exception);
-        }
-    }
-
-    private static async Task PumpAsync(Stream source, DockerStreamType stream,
-        Func<DockerOutputFrame, CancellationToken, ValueTask> writeFrameAsync, SemaphoreSlim writeGate,
-        TaskCompletionSource<Exception> forwardingFailure, CancellationToken ct)
-    {
-        var buffer = new byte[StreamingBufferBytes];
-        try
-        {
-            while (true)
-            {
-                var read = await source.ReadAsync(buffer.AsMemory(), CancellationToken.None).ConfigureAwait(false);
-                if (read == 0)
-                {
-                    return;
-                }
-
-                if (ct.IsCancellationRequested || forwardingFailure.Task.IsCompleted)
-                {
-                    continue;
-                }
-
-                var lockTaken = false;
-                try
-                {
-                    await writeGate.WaitAsync(ct).ConfigureAwait(false);
-                    lockTaken = true;
-                    if (!ct.IsCancellationRequested && !forwardingFailure.Task.IsCompleted)
-                    {
-                        await writeFrameAsync(new DockerOutputFrame(stream, [.. buffer[..read]]), ct).ConfigureAwait(false);
-                    }
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    // The parent kills the child; this pump continues draining both pipes to EOF.
-                }
-                catch (Exception exception)
-                {
-                    forwardingFailure.TrySetResult(exception);
-                }
-                finally
-                {
-                    if (lockTaken)
-                    {
-                        writeGate.Release();
-                    }
                 }
             }
         }

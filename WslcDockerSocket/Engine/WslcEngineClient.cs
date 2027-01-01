@@ -7,19 +7,25 @@ using System.Text.Json;
 using Api;
 using Api.Contracts;
 
-/// <summary>A started exec.</summary>
-/// <param name="Stream">Carries the exec's input and output.</param>
+/// <summary>A connection that carries the input and output of an exec or a container.</summary>
+/// <param name="Stream">Carries the input and output.</param>
 /// <param name="Head">The engine's response header block, to be passed on to the client.</param>
 /// <param name="Remainder">Output that arrived together with the header block.</param>
-internal sealed record ExecAttachment(EngineStream Stream, byte[] Head, byte[] Remainder) : IDisposable
+internal sealed record EngineAttachment(EngineStream Stream, byte[] Head, byte[] Remainder) : IDisposable
 {
+    /// <summary>Whether the client's input is to be forwarded.</summary>
+    public bool OpenStdin { get; init; }
+
+    /// <summary>Whether the other end is a terminal.</summary>
+    public bool Tty { get; init; }
+
     public void Dispose() => Stream.Dispose();
 }
-
 /// <summary>
 /// Calls the Docker Engine API of the dockerd inside the WSLC session for what the wslc CLI cannot serve:
 /// <c>wslc container exec</c> has no interactive mode over pipes, and <c>wslc container cp</c> cuts off an archive
-/// read from one. Only the requests and fields listed here are passed on.
+/// read from one, <c>wslc container logs</c> drops the fraction of a time bound, and wslc offers no attach, wait
+/// condition, or terminal size for a container. Only the requests and fields listed here are passed on.
 /// </summary>
 internal sealed class WslcEngineClient : IDisposable
 {
@@ -70,6 +76,35 @@ internal sealed class WslcEngineClient : IDisposable
             : throw Unreachable($"no {PathStatHeader} header in the response");
     }
 
+    /// <summary>Returns the archive of a path; the caller relays the response.</summary>
+    public Task<HttpResponseMessage> DownloadArchiveAsync(string containerId, string path, CancellationToken ct) =>
+        SendAsync(HttpMethod.Get, ArchivePath(containerId, path), null, ct);
+
+    public async Task<JsonElement> InspectContainerAsync(string containerId, CancellationToken ct)
+    {
+        using var response = await SendAsync(HttpMethod.Get, $"/containers/{containerId}/json", null, ct)
+            .ConfigureAwait(false);
+        return await ReadJsonAsync(response, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Returns as soon as the engine is waiting; the body of the response arrives once the condition is met.
+    /// </summary>
+    public Task<HttpResponseMessage> WaitContainerAsync(string containerId, string? condition, CancellationToken ct) =>
+        SendAsync(HttpMethod.Post, string.IsNullOrEmpty(condition)
+            ? $"/containers/{containerId}/wait"
+            : $"/containers/{containerId}/wait?condition={condition}", null, ct);
+
+    public Task ResizeContainerAsync(string containerId, int height, int width, CancellationToken ct) =>
+        ResizeAsync($"/containers/{containerId}", height, width, ct);
+
+    /// <summary>Returns the log stream, framed as the container calls for; the caller relays the response.</summary>
+    public Task<HttpResponseMessage> LogsAsync(string containerId, QueryString query, CancellationToken ct) =>
+        SendAsync(HttpMethod.Get, $"/containers/{containerId}/logs{query.Value}", null, ct);
+
+    public Task<EngineAttachment> AttachContainerAsync(string containerId, QueryString query, CancellationToken ct) =>
+        UpgradeAsync($"/containers/{containerId}/attach{query.Value}", [], ct);
+
     public async Task<string> CreateExecAsync(string containerId, DockerExecCreateRequest request, CancellationToken ct)
     {
         var body = new
@@ -97,9 +132,12 @@ internal sealed class WslcEngineClient : IDisposable
         return await ReadJsonAsync(response, ct).ConfigureAwait(false);
     }
 
-    public async Task ResizeExecAsync(string execId, int height, int width, CancellationToken ct)
+    public Task ResizeExecAsync(string execId, int height, int width, CancellationToken ct) =>
+        ResizeAsync($"/exec/{execId}", height, width, ct);
+
+    private async Task ResizeAsync(string target, int height, int width, CancellationToken ct)
     {
-        var path = string.Create(CultureInfo.InvariantCulture, $"/exec/{execId}/resize?h={height}&w={width}");
+        var path = string.Create(CultureInfo.InvariantCulture, $"{target}/resize?h={height}&w={width}");
         using var response = await SendAsync(HttpMethod.Post, path, null, ct).ConfigureAwait(false);
     }
 
@@ -108,14 +146,17 @@ internal sealed class WslcEngineClient : IDisposable
         SendAsync(HttpMethod.Post, $"/exec/{execId}/start", StartBody(request), ct);
 
     /// <summary>Starts an exec on a connection of its own, which then carries the exec's input and output.</summary>
-    public async Task<ExecAttachment> AttachExecAsync(string execId, DockerExecStartRequest request, CancellationToken ct)
+    public Task<EngineAttachment> AttachExecAsync(string execId, DockerExecStartRequest request, CancellationToken ct) =>
+        UpgradeAsync($"/exec/{execId}/start",
+            JsonSerializer.SerializeToUtf8Bytes(StartBody(request), DockerJson.Options), ct);
+
+    private async Task<EngineAttachment> UpgradeAsync(string path, byte[] body, CancellationToken ct)
     {
         var stream = _runner.ConnectEngine();
         try
         {
-            var body = JsonSerializer.SerializeToUtf8Bytes(StartBody(request), DockerJson.Options);
             var head = Encoding.ASCII.GetBytes(string.Create(CultureInfo.InvariantCulture,
-                $"POST /exec/{execId}/start HTTP/1.1\r\nHost: engine\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\n\r\n"));
+                $"POST {path} HTTP/1.1\r\nHost: engine\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\n\r\n"));
             await stream.WriteAsync((byte[])[.. head, .. body], ct).ConfigureAwait(false);
             await stream.FlushAsync(ct).ConfigureAwait(false);
             return await ReadUpgradeAsync(stream, ct).ConfigureAwait(false);
@@ -138,7 +179,7 @@ internal sealed class WslcEngineClient : IDisposable
             ? new { request.Detach, request.Tty, ConsoleSize = size }
             : new { request.Detach, request.Tty };
 
-    private static async Task<ExecAttachment> ReadUpgradeAsync(EngineStream stream, CancellationToken ct)
+    private static async Task<EngineAttachment> ReadUpgradeAsync(EngineStream stream, CancellationToken ct)
     {
         var received = new MemoryStream();
         var buffer = new byte[4096];
@@ -161,7 +202,7 @@ internal sealed class WslcEngineClient : IDisposable
 
         if (status is (int)HttpStatusCode.SwitchingProtocols or (int)HttpStatusCode.OK)
         {
-            return new ExecAttachment(stream, head, bytes[head.Length..]);
+            return new EngineAttachment(stream, head, bytes[head.Length..]);
         }
 
         // A refusal carries the reason as a JSON body of a declared length.

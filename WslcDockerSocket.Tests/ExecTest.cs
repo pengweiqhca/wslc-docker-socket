@@ -170,7 +170,7 @@ public sealed class ExecTest
         var response = new MemoryStream();
         var reading = output.Reader.CopyToAsync(response, ct);
 
-        await new DockerExecHijackConnectionHandler(engine).HandleAsync(connection, _ => Task.CompletedTask)
+        await new DockerHijackConnectionHandler(engine).HandleAsync(connection, _ => Task.CompletedTask)
             .WaitAsync(TimeSpan.FromSeconds(30), ct);
 
         await reading;

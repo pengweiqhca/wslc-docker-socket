@@ -5,7 +5,6 @@ using WslcDockerSocket.Api;
 using WslcDockerSocket.Api.Contracts;
 using WslcDockerSocket.Engine;
 using WslcDockerSocket.Hosting;
-using WslcDockerSocket.Streaming;
 
 namespace WslcDockerSocket.Tests;
 
@@ -19,17 +18,6 @@ public sealed class DockerProtocolUnitTest
     public void ImageReferenceCanonicalizesDockerCompatibleNames(string input, string expected)
     {
         Assert.Equal(expected, DockerImageReference.Parse(input).CanonicalName);
-    }
-
-    [Fact]
-    public async Task RawStreamFrameUsesDockerEightByteMultiplexHeader()
-    {
-        await using var stream = new MemoryStream();
-        await DockerStreams.WriteFrameAsync(stream,
-            new DockerOutputFrame(DockerStreamType.Stderr, Encoding.UTF8.GetBytes("err")),
-            TestContext.Current.CancellationToken);
-
-        Assert.Equal(new byte[] { 2, 0, 0, 0, 0, 0, 0, 3, (byte)'e', (byte)'r', (byte)'r' }, stream.ToArray());
     }
 
     [Fact]
@@ -80,42 +68,6 @@ public sealed class DockerProtocolUnitTest
 
         Assert.Equal((ushort)18080, result[new DockerPortKey(8080, PortProtocol.TCP)]);
         Assert.Equal((ushort)28080, result[new DockerPortKey(8080, PortProtocol.UDP)]);
-    }
-
-    [Fact]
-    public async Task SlowAttachSubscriberIsCompletedInsteadOfGrowingWithoutBound()
-    {
-        var output = new DockerOutputBuffer();
-        using var subscription = output.Subscribe(includeSnapshot: false, includeStdout: true, includeStderr: true);
-        for (var index = 0; index <= 128; index++)
-        {
-            output.Append(DockerStreamType.Stdout, [(byte)index]);
-        }
-
-        var exception = await Record.ExceptionAsync(async () =>
-        {
-            await foreach (var _ in subscription.Reader.ReadAllAsync(TestContext.Current.CancellationToken))
-            {
-            }
-        });
-        Assert.IsType<IOException>(exception);
-    }
-
-    [Fact]
-    public void StreamOptionsRespectLogsStreamAndOutputFlags()
-    {
-        var options = DockerStreamOptions.FromQuery(new QueryCollection(new Dictionary<string, StringValues>
-        {
-            ["logs"] = "1",
-            ["stream"] = "false",
-            ["stdout"] = "true",
-            ["stderr"] = "0",
-        }));
-
-        Assert.True(options.Logs);
-        Assert.False(options.Stream);
-        Assert.True(options.IncludeStdout);
-        Assert.False(options.IncludeStderr);
     }
 
     [Fact]

@@ -3,7 +3,6 @@ using Microsoft.Extensions.Primitives;
 using WslcDockerSocket.Api;
 using WslcDockerSocket.Api.Contracts;
 using WslcDockerSocket.Engine;
-using WslcDockerSocket.Streaming;
 
 namespace WslcDockerSocket.Tests;
 
@@ -590,34 +589,6 @@ public sealed class WslcCliDefaultScopeTest
     }
 
     [Fact]
-    public async Task FollowingLogsForwardsSeparatePipesWithAnUnqualifiedCliVector()
-    {
-        var runner = new RecordingRunner(
-            command => command.SequenceEqual(["container", "list", "-a", "--format", "json"])
-                ? new WslcCommandResult("{\"Id\":\"container-1\",\"Name\":\"default-container\",\"Image\":\"redis\",\"State\":2}", "", 0)
-                : throw new Xunit.Sdk.XunitException($"Unexpected finite command: {string.Join(' ', command)}"),
-            async (command, writeFrameAsync, ct) =>
-            {
-                Assert.Equal(["container", "logs", "--follow", "container-1"], command);
-                await writeFrameAsync(new DockerOutputFrame(DockerStreamType.Stdout, "out\\n"u8.ToArray()), ct);
-                await writeFrameAsync(new DockerOutputFrame(DockerStreamType.Stderr, "err\\n"u8.ToArray()), ct);
-            });
-        var frames = new List<DockerOutputFrame>();
-        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-
-        await engine.StreamLogsAsync("container-1", (frame, _) =>
-        {
-            frames.Add(frame);
-            return ValueTask.CompletedTask;
-        }, TestContext.Current.CancellationToken);
-
-        Assert.Collection(frames,
-            frame => { Assert.Equal(DockerStreamType.Stdout, frame.Stream); Assert.Equal("out\\n"u8.ToArray(), frame.Data); },
-            frame => { Assert.Equal(DockerStreamType.Stderr, frame.Stream); Assert.Equal("err\\n"u8.ToArray(), frame.Data); });
-        AssertDefaultScope(runner);
-    }
-
-    [Fact]
     public async Task EventsAsksForJsonAndPassesBoundsAndFilters()
     {
         var runner = new RecordingRunner(new WslcCommandResult(string.Empty, string.Empty, 0));
@@ -957,7 +928,6 @@ public sealed class WslcCliDefaultScopeTest
 
     internal sealed class RecordingRunner(
         Func<IReadOnlyList<string>, WslcCommandResult> resultFactory,
-        Func<IReadOnlyList<string>, Func<DockerOutputFrame, CancellationToken, ValueTask>, CancellationToken, Task> streamAsync,
         Func<IReadOnlyList<string>, Func<string, CancellationToken, ValueTask>, CancellationToken, Task>? streamLinesAsync = null)
         : IWslcCommandRunner
     {
@@ -967,12 +937,7 @@ public sealed class WslcCliDefaultScopeTest
 
         public RecordingRunner(WslcCommandResult result,
             Func<IReadOnlyList<string>, Func<string, CancellationToken, ValueTask>, CancellationToken, Task> streamLinesAsync)
-            : this(_ => result, (_, _, _) => Task.CompletedTask, streamLinesAsync)
-        {
-        }
-
-        public RecordingRunner(Func<IReadOnlyList<string>, WslcCommandResult> resultFactory)
-            : this(resultFactory, (_, _, _) => Task.CompletedTask)
+            : this(_ => result, streamLinesAsync)
         {
         }
 
@@ -991,13 +956,6 @@ public sealed class WslcCliDefaultScopeTest
             // Image listing inspects images concurrently, so recording must be thread safe.
             lock (Commands) Commands.Add([.. command]);
             return Task.FromResult(resultFactory(command));
-        }
-
-        public Task StreamAsync(IReadOnlyList<string> command,
-            Func<DockerOutputFrame, CancellationToken, ValueTask> writeFrameAsync, CancellationToken ct)
-        {
-            Commands.Add([.. command]);
-            return streamAsync(command, writeFrameAsync, ct);
         }
 
         public Task<int> StreamConsoleLinesAsync(IReadOnlyList<string> command,

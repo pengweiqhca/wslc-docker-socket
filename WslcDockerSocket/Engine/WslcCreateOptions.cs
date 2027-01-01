@@ -41,6 +41,7 @@ internal static class WslcCreateOptions
         AddValue(command, "--stop-signal", request.StopSignal);
         if (request.StopTimeout is { } stopTimeout) command.AddRange(["--stop-timeout", Text(stopTimeout)]);
         if (request.OpenStdin) command.Add("--interactive");
+        if (request.Tty) command.Add("--tty");
         AddHealthcheck(command, request.Healthcheck);
 
         if (request.HostConfig is not { } host) return;

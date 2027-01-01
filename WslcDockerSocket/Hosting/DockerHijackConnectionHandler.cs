@@ -12,11 +12,13 @@ using Api.Contracts;
 using Engine;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Connections.Features;
+using Microsoft.AspNetCore.WebUtilities;
 
 /// <summary>
-/// Handles Docker's HTTP/1.1 exec hijack before Kestrel's HTTP parser applies normal response framing.
+/// Handles the requests with which Docker's clients take over a connection, exec start and container attach, before
+/// Kestrel's HTTP parser applies normal response framing.
 /// </summary>
-internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
+internal sealed class DockerHijackConnectionHandler(WslcDockerEngine engine)
 {
     private const int BufferBytes = 81920;
     private static readonly TimeSpan ClientPollInterval = TimeSpan.FromSeconds(1);
@@ -43,24 +45,26 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
             var request = TryReadRequest(buffer);
             switch (request.Kind)
             {
-                case DockerExecHijackRequestKind.NeedMoreData when !readResult.IsCompleted:
+                case DockerHijackRequestKind.NeedMoreData when !readResult.IsCompleted:
                     input.AdvanceTo(buffer.Start, buffer.End);
                     continue;
-                case DockerExecHijackRequestKind.NeedMoreData:
+                case DockerHijackRequestKind.NeedMoreData:
                     input.AdvanceTo(buffer.Start, buffer.Start);
                     await next(connection).ConfigureAwait(false);
                     return;
-                case DockerExecHijackRequestKind.PassThrough:
+                case DockerHijackRequestKind.PassThrough:
                     // Preserve the request for Kestrel and mark none of it examined so it reads it immediately.
                     input.AdvanceTo(buffer.Start, buffer.Start);
                     await next(connection).ConfigureAwait(false);
                     return;
-                case DockerExecHijackRequestKind.Hijack:
-                    // Whatever follows the request is already the exec's input and stays in the pipe.
+                case DockerHijackRequestKind.ExecStart:
+                case DockerHijackRequestKind.ContainerAttach:
+                    // Whatever follows the request is already input and stays in the pipe.
                     input.AdvanceTo(buffer.GetPosition(request.Length), buffer.GetPosition(request.Length));
                     try
                     {
-                        await RunExecAsync(connection, request.ExecId!, ReadStartRequest(request.Body!)).ConfigureAwait(false);
+                        using var attachment = await OpenAsync(request).ConfigureAwait(false);
+                        await RelayAsync(connection, attachment).ConfigureAwait(false);
                     }
                     catch (DockerApiException exception)
                     {
@@ -73,21 +77,24 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
 
                     return;
                 default:
-                    throw new InvalidOperationException("Unknown Docker exec hijack request state.");
+                    throw new InvalidOperationException("Unknown Docker hijack request state.");
             }
         }
     }
 
-    /// <summary>
-    /// Relays between the client and the exec until the engine ends the output, which is how Docker's clients know
-    /// the exec is over, or until the client is gone.
-    /// </summary>
-    private async Task RunExecAsync(ConnectionContext connection, string execId, DockerExecStartRequest request)
-    {
-        var exec = await engine.InspectExecAsync(execId, CancellationToken.None).ConfigureAwait(false);
-        var openStdin = exec.TryGetProperty("OpenStdin", out var value) && value.ValueKind == JsonValueKind.True;
-        using var attachment = await engine.AttachExecAsync(execId, request, CancellationToken.None).ConfigureAwait(false);
+    // Not tied to ConnectionClosed, which also fires when a client has merely stopped sending.
+    private Task<EngineAttachment> OpenAsync(DockerHijackRequest request) =>
+        request.Kind == DockerHijackRequestKind.ContainerAttach
+            ? engine.AttachContainerAsync(request.Id!, new QueryCollection(QueryHelpers.ParseQuery(request.Query)),
+                CancellationToken.None)
+            : engine.AttachExecAsync(request.Id!, ReadStartRequest(request.Body!), CancellationToken.None);
 
+    /// <summary>
+    /// Relays between the client and the engine until the engine ends the output, which is how Docker's clients know
+    /// it is over, or until the client is gone.
+    /// </summary>
+    private static async Task RelayAsync(ConnectionContext connection, EngineAttachment attachment)
+    {
         // The output is written to the pipe or socket itself, which guarantees that all of it is on its way by the
         // time the connection is ended. Kestrel would end a named pipe with DisconnectNamedPipe, which the client
         // reads as an error rather than end of stream; closing the pipe reads as end of stream.
@@ -99,15 +106,14 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
                 : new NetworkStream(socket, ownsSocket: false));
 
         // Neither side is tied to ConnectionClosed: it also fires when a client merely stops sending, which Docker's
-        // CLI does at once for an exec without input.
+        // CLI does at once when it has no input.
         using var finished = new CancellationTokenSource();
         var output = SendOutputAsync(attachment, client, finished.Token);
-        var clientGone = RelayInputAsync(connection.Transport.Input, attachment.Stream, pipe, openStdin,
-            request.Tty, finished.Token);
+        var clientGone = RelayInputAsync(connection.Transport.Input, attachment, pipe, finished.Token);
         await Task.WhenAny(output, clientGone).ConfigureAwait(false);
 
         await finished.CancelAsync().ConfigureAwait(false);
-        // Ends a relay that is blocked on the engine; the command itself keeps running there, as it does with Docker.
+        // Ends a relay that is blocked on the engine; the process itself keeps running there, as it does with Docker.
         await attachment.Stream.DisposeAsync().ConfigureAwait(false);
         await IgnoreDisconnectAsync(output).ConfigureAwait(false);
         await IgnoreDisconnectAsync(clientGone).ConfigureAwait(false);
@@ -141,7 +147,7 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
         }
     }
 
-    private static async Task SendOutputAsync(ExecAttachment attachment, Stream client, CancellationToken ct)
+    private static async Task SendOutputAsync(EngineAttachment attachment, Stream client, CancellationToken ct)
     {
         await client.WriteAsync(attachment.Head, ct).ConfigureAwait(false);
         // Never write nothing: on a named pipe that is the end-of-stream message.
@@ -157,10 +163,11 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
     }
 
     /// <summary>Forwards the client's input, and completes only once the client is gone.</summary>
-    private static async Task RelayInputAsync(PipeReader input, EngineStream exec, NamedPipeServerStream? pipe,
-        bool openStdin, bool tty, CancellationToken ct)
+    private static async Task RelayInputAsync(PipeReader input, EngineAttachment attachment, NamedPipeServerStream? pipe,
+        CancellationToken ct)
     {
-        var forwarding = openStdin;
+        var engineInput = attachment.Stream;
+        var forwarding = attachment.OpenStdin;
         ReadResult read;
         do
         {
@@ -169,13 +176,13 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
             {
                 if (forwarding)
                 {
-                    foreach (var segment in read.Buffer) await exec.WriteAsync(segment, ct).ConfigureAwait(false);
-                    await exec.FlushAsync(ct).ConfigureAwait(false);
+                    foreach (var segment in read.Buffer) await engineInput.WriteAsync(segment, ct).ConfigureAwait(false);
+                    await engineInput.FlushAsync(ct).ConfigureAwait(false);
                 }
             }
             catch (IOException)
             {
-                // The exec stopped reading, typically because the command exited; its output says how it went.
+                // The process stopped reading, typically because it exited; its output says how it went.
                 forwarding = false;
             }
             finally
@@ -186,8 +193,8 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
         while (!read.IsCompleted);
 
         // A terminal's input does not end while the client is there.
-        if (openStdin && tty) return;
-        if (forwarding) exec.CompleteWriting();
+        if (attachment is { OpenStdin: true, Tty: true }) return;
+        if (forwarding) engineInput.CompleteWriting();
 
         // The client only stopped sending. A pipe tells when it leaves; over TCP just a failed write can.
         while (pipe is null || IsConnected(pipe)) await Task.Delay(ClientPollInterval, ct).ConfigureAwait(false);
@@ -236,20 +243,20 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
         await output.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    private static DockerExecHijackRequest TryReadRequest(ReadOnlySequence<byte> buffer)
+    private static DockerHijackRequest TryReadRequest(ReadOnlySequence<byte> buffer)
     {
         var data = buffer.ToArray();
         var headerEnd = data.AsSpan().IndexOf(HeaderTerminator);
         if (headerEnd < 0)
         {
-            return DockerExecHijackRequest.NeedMoreData;
+            return DockerHijackRequest.NeedMoreData;
         }
 
         var header = Encoding.ASCII.GetString(data, 0, headerEnd);
         var lines = header.Split("\r\n");
-        if (lines.Length == 0 || !TryGetExecId(lines[0], out var execId))
+        if (lines.Length == 0 || !TryGetTarget(lines[0], out var kind, out var id, out var query))
         {
-            return DockerExecHijackRequest.PassThrough;
+            return DockerHijackRequest.PassThrough;
         }
 
         var contentLength = 0;
@@ -267,7 +274,7 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
             if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
                 && (!int.TryParse(value, out contentLength) || contentLength < 0))
             {
-                return DockerExecHijackRequest.PassThrough;
+                return DockerHijackRequest.PassThrough;
             }
 
             if (name.Equals("Connection", StringComparison.OrdinalIgnoreCase)
@@ -280,20 +287,22 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
 
         if (!hasUpgrade)
         {
-            return DockerExecHijackRequest.PassThrough;
+            return DockerHijackRequest.PassThrough;
         }
 
         var bodyStart = headerEnd + HeaderTerminator.Length;
         var requestLength = checked(bodyStart + contentLength);
         return data.Length < requestLength
-            ? DockerExecHijackRequest.NeedMoreData
-            : new DockerExecHijackRequest(DockerExecHijackRequestKind.Hijack, requestLength, execId,
-                data[bodyStart..requestLength]);
+            ? DockerHijackRequest.NeedMoreData
+            : new DockerHijackRequest(kind, requestLength, id, query, data[bodyStart..requestLength]);
     }
 
-    private static bool TryGetExecId(string requestLine, out string? execId)
+    private static bool TryGetTarget(string requestLine, out DockerHijackRequestKind kind, out string? id,
+        out string? query)
     {
-        execId = null;
+        kind = DockerHijackRequestKind.PassThrough;
+        id = null;
+        query = null;
         var parts = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length != 3 || !parts[0].Equals("POST", StringComparison.OrdinalIgnoreCase)
             || !parts[2].Equals("HTTP/1.1", StringComparison.OrdinalIgnoreCase))
@@ -301,34 +310,49 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
             return false;
         }
 
-        var path = parts[1].Split('?', 2)[0];
-        var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var target = parts[1].Split('?', 2);
+        var segments = target[0].Split('/', StringSplitOptions.RemoveEmptyEntries);
         var offset = segments.Length == 4 && segments[0].StartsWith('v') ? 1 : 0;
-        if (segments.Length - offset != 3 || !segments[offset].Equals("exec", StringComparison.OrdinalIgnoreCase)
-            || !segments[offset + 2].Equals("start", StringComparison.OrdinalIgnoreCase)
-            || string.IsNullOrWhiteSpace(segments[offset + 1]))
+        if (segments.Length - offset != 3 || string.IsNullOrWhiteSpace(segments[offset + 1]))
         {
             return false;
         }
 
-        execId = Uri.UnescapeDataString(segments[offset + 1]);
+        if (segments[offset].Equals("exec", StringComparison.OrdinalIgnoreCase)
+            && segments[offset + 2].Equals("start", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = DockerHijackRequestKind.ExecStart;
+        }
+        else if (segments[offset].Equals("containers", StringComparison.OrdinalIgnoreCase)
+                 && segments[offset + 2].Equals("attach", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = DockerHijackRequestKind.ContainerAttach;
+        }
+        else
+        {
+            return false;
+        }
+
+        id = Uri.UnescapeDataString(segments[offset + 1]);
+        query = target.Length > 1 ? target[1] : string.Empty;
         return true;
     }
 
-    private enum DockerExecHijackRequestKind
+    private enum DockerHijackRequestKind
     {
         NeedMoreData,
         PassThrough,
-        Hijack,
+        ExecStart,
+        ContainerAttach,
     }
 
-    private readonly record struct DockerExecHijackRequest(DockerExecHijackRequestKind Kind, long Length, string? ExecId,
-        byte[]? Body)
+    private readonly record struct DockerHijackRequest(DockerHijackRequestKind Kind, long Length, string? Id,
+        string? Query, byte[]? Body)
     {
-        public static DockerExecHijackRequest NeedMoreData { get; } =
-            new(DockerExecHijackRequestKind.NeedMoreData, 0, null, null);
+        public static DockerHijackRequest NeedMoreData { get; } =
+            new(DockerHijackRequestKind.NeedMoreData, 0, null, null, null);
 
-        public static DockerExecHijackRequest PassThrough { get; } =
-            new(DockerExecHijackRequestKind.PassThrough, 0, null, null);
+        public static DockerHijackRequest PassThrough { get; } =
+            new(DockerHijackRequestKind.PassThrough, 0, null, null, null);
     }
 }
