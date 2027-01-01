@@ -204,7 +204,7 @@ schtasks /create /tn "wslc session" /tr "wslc ps" /sc onlogon /f
 
 **重命名。** wslc 不支持重命名，因此 `POST /containers/{id}/rename` 会转发到 dockerd。之后 wslc 命令可以解析新名称，但列表仍保留旧名称；适配器会记住新名称，并在启动时从 inspect 重新读取。WSLC session 重启前，`wslc container list` 本身仍会显示旧名称。
 
-**网络。** 卷或网络通过精确名称匹配，网络还支持按 ID 前缀匹配。容器列表会包含网络 ID；如果缺少这些 ID，Compose 会在每次 `up` 时重新创建网络。
+**网络。** 卷或网络通过精确名称匹配，网络还支持按 ID 前缀匹配。容器列表会包含网络 ID；如果缺少这些 ID，Compose 会在每次 `up` 时重新创建容器。
 
 **动态端口。** WSLC 要求主机端口明确且非零，因此 Docker 请求端口 `0` 或未指定主机端口时，适配器会先分配一个可用 TCP 端口，再构建发布参数。
 
