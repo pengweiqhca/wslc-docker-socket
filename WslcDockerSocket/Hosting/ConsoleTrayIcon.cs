@@ -50,7 +50,7 @@ internal sealed class ConsoleTrayIcon : IDisposable
 
     /// <summary>
     /// Hides the console window as early as possible in tray-icon mode, before the rest of startup (host
-    /// building, Hyper-V adapter detection, etc.) has a chance to run and keep it visible for longer than
+    /// building, etc.) has a chance to run and keep it visible for longer than
     /// necessary. There's no console window to hide when <c>GetConsoleWindow()</c> returns none, e.g. when the
     /// process was launched detached from any console.
     /// </summary>

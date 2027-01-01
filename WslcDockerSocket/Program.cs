@@ -1,5 +1,9 @@
+using System.IO.Pipes;
 using System.Net;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.NamedPipes;
 using Microsoft.Extensions.Options;
 #if DEBUG
 using Microsoft.OpenApi;
@@ -19,47 +23,76 @@ builder.Configuration.AddJsonFile("appsettings.user.json", optional: true, reloa
 
 var socketOptions = DockerSocketOptions.From(builder.Configuration);
 
-var hyperVTcpAddress = socketOptions.DisableHyperVTcp
-    ? null
-    : IPAddress.Parse(socketOptions.HyperVTcpAddress!);
-
-// Containers need a listener they can actually reach to get Docker-socket-mount requests translated into a
-// DOCKER_HOST TCP endpoint (see DockerSocketMount). Loopback and the docker-bridge gateway are both internal
-// to the WSLC VM/container and never reach Windows, so only the Hyper-V virtual switch address works here.
-builder.Services.AddSingleton(hyperVTcpAddress is null
+// A request to mount the Docker socket is turned into this endpoint, see DockerSocketMount.
+builder.Services.AddSingleton(socketOptions.DisableContainerAccess
     ? DockerSocketMountAdvertisement.None
-    : new DockerSocketMountAdvertisement(new Uri($"tcp://{hyperVTcpAddress}:{socketOptions.TcpPort}")));
+    : new DockerSocketMountAdvertisement(new Uri($"tcp://{socketOptions.ContainerHost}:{socketOptions.TcpPort}")));
 
 builder.Services.AddSingleton<IConfigureOptions<KestrelServerOptions>>(provider =>
-    new ConfigureNamedOptions<KestrelServerOptions, DockerExecHijackConnectionHandler>(null,
-        provider.GetRequiredService<DockerExecHijackConnectionHandler>(),
-        (options, execHijackHandler) =>
+    new ConfigureNamedOptions<KestrelServerOptions, DockerHijackConnectionHandler>(null,
+        provider.GetRequiredService<DockerHijackConnectionHandler>(),
+        (options, hijackHandler) =>
         {
             void Configure(ListenOptions listener) =>
-                listener.Use(next => connection => execHijackHandler.HandleAsync(connection, next));
+                listener.Use(next => connection => hijackHandler.HandleAsync(connection, next));
 
-            if (socketOptions.EnableTcp) options.ListenLocalhost(socketOptions.TcpPort, Configure);
-            if (hyperVTcpAddress is not null) options.Listen(new IPEndPoint(hyperVTcpAddress, socketOptions.TcpPort), Configure);
+            var logger = provider.GetRequiredService<ILoggerFactory>().CreateLogger("DockerSocket");
+            // One loopback listener serves both this machine and, through it, containers. WSLC carries their
+            // connections out in a process of this user, so they pass the same check.
+            if (socketOptions.EnableTcp || !socketOptions.DisableContainerAccess)
+            {
+                options.Listen(IPAddress.Loopback, socketOptions.TcpPort, listener =>
+                {
+                    if (!socketOptions.AllowLocalUsers)
+                    {
+                        listener.Use(next => connection =>
+                        {
+                            if (connection is { RemoteEndPoint: IPEndPoint peer, LocalEndPoint: IPEndPoint local }
+                                && LoopbackPeer.IsCurrentUser(peer, local))
+                            {
+                                return next(connection);
+                            }
+
+                            logger.LogForeignConnection(connection.RemoteEndPoint);
+                            connection.Abort();
+                            return Task.CompletedTask;
+                        });
+                    }
+
+                    Configure(listener);
+                });
+            }
+
             if (!socketOptions.DisableNamedPipe) options.ListenNamedPipe(socketOptions.NamedPipe, Configure);
         }));
-
-/*builder.Host.UseWindowsService(options => options.ServiceName = "wslc-docker-socket");
 
 builder.Services.PostConfigure<NamedPipeTransportOptions>(options =>
 {
     if (socketOptions.DisableNamedPipe || !OperatingSystem.IsWindows()) return;
 
+    // CurrentUserOnly would also require the same elevation level, which locks an elevated adapter's own user out of it.
     options.CurrentUserOnly = false;
 
     var security = new PipeSecurity();
-
-    security.AddAccessRule(new PipeAccessRule(
-        new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
-        PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
-        AccessControlType.Allow));
+    using var identity = WindowsIdentity.GetCurrent();
+    security.AddAccessRule(new PipeAccessRule(identity.User!, PipeAccessRights.FullControl, AccessControlType.Allow));
+    if (socketOptions.AllowLocalUsers)
+    {
+        // Clients open the pipe for generic write, which includes the right to create an instance.
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
+            AccessControlType.Allow));
+    }
 
     options.PipeSecurity = security;
-});*/
+
+    // Over a named pipe Docker's clients signal the end of their input with an empty message, which only a
+    // message-mode pipe carries; dockerd's own pipe is one. Without it `docker exec -i` never sees its input end.
+    options.CreateNamedPipeServerStream = context => NamedPipeServerStreamAcl.Create(
+        context.NamedPipeEndPoint.PipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+        PipeTransmissionMode.Message, context.PipeOptions, inBufferSize: 0, outBufferSize: 0, context.PipeSecurity);
+});
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -68,7 +101,8 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 });
 builder.Services.AddSingleton(provider => new WslcDockerEngine(new WslcCommandRunner(socketOptions.Session),
     new WslRuntimeDiagnosticsProvider(), provider.GetRequiredService<DockerSocketMountAdvertisement>()));
-builder.Services.AddSingleton<DockerExecHijackConnectionHandler>();
+builder.Services.AddSingleton<DockerHijackConnectionHandler>();
+builder.Services.AddHostedService<ContainerNameRecovery>();
 
 #if DEBUG
 builder.Services.AddEndpointsApiExplorer();
@@ -93,6 +127,12 @@ if (trayIcon is not null) app.Lifetime.ApplicationStopping.Register(trayIcon.Dis
 // WebApplication would otherwise match endpoints ahead of all application middleware.
 app.UseDockerApiVersionPathBase();
 app.UseDockerApiExceptionHandler();
+// Named pipe connections have no address; the pipe's access list covers them.
+app.Use((context, next) => context.Connection.RemoteIpAddress is null
+                           || DockerClientRequest.IsExpected(context.Request, socketOptions.ContainerHost)
+    ? next(context)
+    : DockerResults.WriteErrorAsync(context, StatusCodes.Status403Forbidden,
+        "Requests from web pages are not accepted by the WSLC Docker socket.", context.RequestAborted));
 app.UseRouting();
 #if DEBUG
 app.UseSwagger();
@@ -106,3 +146,9 @@ app.MapDockerApi();
 app.Run();
 
 public partial class Program;
+
+internal static partial class ProgramLog
+{
+    [LoggerMessage(LogLevel.Warning, "Refused a connection from {Peer}, which is not a process of the current user.")]
+    public static partial void LogForeignConnection(this ILogger logger, EndPoint? peer);
+}

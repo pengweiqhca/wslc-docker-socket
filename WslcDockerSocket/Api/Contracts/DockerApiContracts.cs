@@ -1,5 +1,8 @@
 namespace WslcDockerSocket.Api.Contracts;
 
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 internal sealed class DockerCreateContainerRequest
 {
     public string? Hostname { get; set; }
@@ -19,6 +22,22 @@ internal sealed class DockerCreateContainerRequest
     public Dictionary<string, string>? Labels { get; set; }
 
     public Dictionary<string, object>? ExposedPorts { get; set; }
+
+    public string? User { get; set; }
+
+    public string? Domainname { get; set; }
+
+    public string? StopSignal { get; set; }
+
+    public int? StopTimeout { get; set; }
+
+    public bool OpenStdin { get; set; }
+
+    public bool NetworkDisabled { get; set; }
+
+    public Dictionary<string, object>? Volumes { get; set; }
+
+    public DockerHealthConfig? Healthcheck { get; set; }
 
     public DockerHostConfig? HostConfig { get; set; }
 
@@ -40,6 +59,79 @@ internal sealed class DockerHostConfig
     public List<object>? Mounts { get; set; }
 
     public Dictionary<string, string>? Tmpfs { get; set; }
+
+    public long Memory { get; set; }
+
+    public string[]? CapAdd { get; set; }
+
+    public string[]? CapDrop { get; set; }
+
+    public DockerRestartPolicy? RestartPolicy { get; set; }
+
+    public long NanoCpus { get; set; }
+
+    public long ShmSize { get; set; }
+
+    public List<DockerUlimit>? Ulimits { get; set; }
+
+    public string[]? Dns { get; set; }
+
+    public string[]? DnsOptions { get; set; }
+
+    public string[]? DnsSearch { get; set; }
+
+    public bool PublishAllPorts { get; set; }
+
+    public List<DockerDeviceRequest>? DeviceRequests { get; set; }
+
+    public string? IpcMode { get; set; }
+
+    /// <summary>Every setting without a property above, kept so that unsupported ones can be rejected.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? OtherSettings { get; set; }
+}
+
+internal sealed class DockerHealthConfig
+{
+    public string[]? Test { get; set; }
+
+    /// <summary>Durations are in nanoseconds; zero keeps the image's value.</summary>
+    public long Interval { get; set; }
+
+    public long Timeout { get; set; }
+
+    public long StartPeriod { get; set; }
+
+    public long StartInterval { get; set; }
+
+    public int Retries { get; set; }
+}
+
+internal sealed class DockerUlimit
+{
+    public string? Name { get; set; }
+
+    public long Soft { get; set; }
+
+    public long Hard { get; set; }
+}
+
+internal sealed class DockerDeviceRequest
+{
+    public string? Driver { get; set; }
+
+    public int Count { get; set; }
+
+    public string[]? DeviceIDs { get; set; }
+
+    public string[][]? Capabilities { get; set; }
+}
+
+internal sealed class DockerRestartPolicy
+{
+    public string? Name { get; set; }
+
+    public int MaximumRetryCount { get; set; }
 }
 
 internal sealed class DockerHostPortBinding
@@ -126,4 +218,31 @@ internal sealed class DockerExecCreateRequest
     public string[]? Env { get; set; }
 
     public string? WorkingDir { get; set; }
+
+    public string? User { get; set; }
+
+    public bool Tty { get; set; }
+
+    public bool AttachStdin { get; set; }
+
+    public bool AttachStdout { get; set; }
+
+    public bool AttachStderr { get; set; }
+
+    public string? DetachKeys { get; set; }
+
+    /// <summary>Terminal height and width.</summary>
+    public int[]? ConsoleSize { get; set; }
+
+    public bool Privileged { get; set; }
+}
+
+internal sealed class DockerExecStartRequest
+{
+    public bool Detach { get; set; }
+
+    public bool Tty { get; set; }
+
+    /// <summary>Terminal height and width.</summary>
+    public int[]? ConsoleSize { get; set; }
 }

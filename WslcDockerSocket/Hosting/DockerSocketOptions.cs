@@ -2,12 +2,11 @@ using System.Security.Principal;
 
 namespace WslcDockerSocket.Hosting;
 
-using System.Net;
 
 internal sealed class DockerSocketOptions
 {
     /// <summary>
-    /// The WSLC session every command runs in. It defaults to the session name wslc derives for the current account, so an elevated adapter stays on the same session as an unelevated one instead of getting the separate <c>wslc-cli-admin-*</c> session wslc picks for an elevated token. Set it empty to let wslc choose the session for the current process.
+    /// The WSLC session every command runs in. Unless configured, it is pinned only for an elevated process, to the session name wslc derives for the account, so that an elevated adapter does not get the separate <c>wslc-cli-admin-*</c> session wslc picks for an elevated token. Set it empty to let wslc choose the session for the current process.
     /// </summary>
     public string? Session { get; init; }
 
@@ -19,11 +18,17 @@ internal sealed class DockerSocketOptions
 
     public required bool EnableTcp { get; init; }
 
-    /// <summary>Whether the additional listener on the Hyper-V virtual switch adapter address is turned off.</summary>
-    public required bool DisableHyperVTcp { get; init; }
+    /// <summary>
+    /// Whether containers are kept from reaching this engine. Otherwise it listens on the loopback address, which
+    /// containers reach as <see cref="ContainerHost"/>.
+    /// </summary>
+    public required bool DisableContainerAccess { get; init; }
 
-    /// <summary>Overrides auto-detection of the Hyper-V virtual switch adapter address.</summary>
-    public string? HyperVTcpAddress { get; init; }
+    /// <summary>The name under which containers reach the loopback address of this machine.</summary>
+    public required string ContainerHost { get; init; }
+
+    /// <summary>Whether other accounts on this machine may use the engine.</summary>
+    public required bool AllowLocalUsers { get; init; }
 
     public static DockerSocketOptions From(IConfiguration configuration)
     {
@@ -37,29 +42,14 @@ internal sealed class DockerSocketOptions
 
         var disableNamedPipe = configuration.GetValue<bool?>("WSLC_DOCKER_SOCKET_DISABLE_NAMED_PIPE") ?? false;
         var enableTcp = configuration.GetValue<bool?>("WSLC_DOCKER_SOCKET_ENABLE_TCP") ?? false;
-        var disableHyperVTcp = configuration.GetValue<bool?>("WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP") ?? false;
-        var configuredHyperVTcpAddress = configuration["WSLC_DOCKER_SOCKET_HYPERV_TCP_ADDRESS"];
-        var hyperVTcpAddress = configuredHyperVTcpAddress;
-        if (!disableHyperVTcp && string.IsNullOrWhiteSpace(hyperVTcpAddress))
-        {
-            hyperVTcpAddress = HyperVNetwork.GetHostVirtualNics().SelectMany(x => x.IPv4Addresses).FirstOrDefault();
-        }
-
-        if (!string.IsNullOrWhiteSpace(hyperVTcpAddress) && !IPAddress.TryParse(hyperVTcpAddress, out _))
-        {
-            throw new InvalidOperationException("WSLC_DOCKER_SOCKET_HYPERV_TCP_ADDRESS must be a valid IPv4 or IPv6 address.");
-        }
-
-        if (!disableHyperVTcp && string.IsNullOrWhiteSpace(hyperVTcpAddress))
+        // The second name is the one released versions used.
+        var disableContainerAccess = configuration.GetValue<bool?>("WSLC_DOCKER_SOCKET_DISABLE_CONTAINER_ACCESS")
+                                     ?? configuration.GetValue<bool?>("WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP") ?? false;
+        var containerHost = configuration["WSLC_DOCKER_SOCKET_CONTAINER_HOST"];
+        if (disableNamedPipe && !enableTcp && disableContainerAccess)
         {
             throw new InvalidOperationException(
-                "Could not detect the Hyper-V virtual switch adapter's IP address. Set WSLC_DOCKER_SOCKET_HYPERV_TCP_ADDRESS to override, or WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP=true to turn the listener off.");
-        }
-
-        if (disableNamedPipe && !enableTcp && disableHyperVTcp)
-        {
-            throw new InvalidOperationException(
-                "At least one listener must be enabled. Set WSLC_DOCKER_SOCKET_ENABLE_TCP=true, WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP=false, or enable the named pipe.");
+                "At least one listener must be enabled. Enable the named pipe, set WSLC_DOCKER_SOCKET_ENABLE_TCP=true, or allow container access.");
         }
 
         return new DockerSocketOptions
@@ -68,9 +58,11 @@ internal sealed class DockerSocketOptions
             DisableNamedPipe = disableNamedPipe,
             TcpPort = configuration.GetValue<ushort?>("WSLC_DOCKER_SOCKET_TCP_PORT") ?? 2375,
             EnableTcp = enableTcp,
-            DisableHyperVTcp = disableHyperVTcp,
-            HyperVTcpAddress = hyperVTcpAddress,
-            Session = IsAdministrator() ? $"wslc-cli-{Environment.UserName}" : null,
+            DisableContainerAccess = disableContainerAccess,
+            ContainerHost = string.IsNullOrWhiteSpace(containerHost) ? "host.wslc.internal" : containerHost,
+            AllowLocalUsers = configuration.GetValue<bool?>("WSLC_DOCKER_SOCKET_ALLOW_LOCAL_USERS") ?? false,
+            Session = configuration["WSLC_DOCKER_SOCKET_SESSION"]
+                      ?? (IsAdministrator() ? $"wslc-cli-{Environment.UserName}" : null),
         };
     }
 

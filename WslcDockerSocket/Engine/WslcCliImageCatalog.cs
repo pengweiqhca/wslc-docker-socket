@@ -230,13 +230,26 @@ internal sealed class WslcCliImageCatalog(IWslcCommandRunner runner)
         return deleted;
     }
 
-    public async Task PullAsync(string image, CancellationToken ct)
+    public async Task PullAsync(string image,
+        Func<DockerPullProgress, CancellationToken, ValueTask> writeProgressAsync, CancellationToken ct)
     {
-        var result = await runner.RunAsync(["image", "pull", image], ct).ConfigureAwait(false);
-        if (result.ExitCode != 0)
+        // Whatever is not progress explains a failure.
+        var detail = new List<string>();
+        var exitCode = await runner.StreamConsoleLinesAsync(["image", "pull", image], async (line, cancellationToken) =>
         {
-            var detail = string.IsNullOrWhiteSpace(result.StandardError) ? result.StandardOutput : result.StandardError;
-            throw new DockerApiException(StatusCodes.Status500InternalServerError, $"wslc image pull failed: {detail.Trim()}");
+            if (DockerPullProgress.TryParse(line, out var progress))
+            {
+                await writeProgressAsync(progress, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                detail.Add(line);
+            }
+        }, ct).ConfigureAwait(false);
+        if (exitCode != 0)
+        {
+            throw new DockerApiException(StatusCodes.Status500InternalServerError,
+                $"wslc image pull failed: {string.Join('\n', detail)}");
         }
     }
 

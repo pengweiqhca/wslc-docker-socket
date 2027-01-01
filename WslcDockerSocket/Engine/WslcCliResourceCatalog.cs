@@ -22,18 +22,7 @@ internal sealed class WslcCliResourceCatalog(IWslcCommandRunner runner)
 
     public async Task<JsonElement> InspectAsync(string resource, string idOrName, CancellationToken ct)
     {
-        var matches = (await ListAsync(resource, ct).ConfigureAwait(false))
-            .Where(candidate => candidate.Id.StartsWith(idOrName, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(candidate.Name, idOrName, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
-        var match = matches.Length switch
-        {
-            0 => throw new DockerApiException(StatusCodes.Status404NotFound, $"No such {resource}: {idOrName}"),
-            1 => matches[0],
-            _ => throw new DockerApiException(StatusCodes.Status409Conflict,
-                $"{resource} identifier '{idOrName}' is ambiguous."),
-        };
-
+        var match = await ResolveAsync(resource, idOrName, ct).ConfigureAwait(false);
         return await InspectAsync(resource, match, ct).ConfigureAwait(false);
     }
 
@@ -44,13 +33,23 @@ internal sealed class WslcCliResourceCatalog(IWslcCommandRunner runner)
         await RunAsync([resource, "remove", match.Name], ct).ConfigureAwait(false);
     }
 
+    /// <summary>The ids of all networks by name.</summary>
+    public async Task<IReadOnlyDictionary<string, string>> ReadNetworkIdsAsync(CancellationToken ct) =>
+        (await ListAsync("network", ct).ConfigureAwait(false)).ToDictionary(item => item.Name, item => item.Id);
+
+    /// <summary>
+    /// Finds a resource by its exact name or, for a network, by the start of its id. A name is never matched by a
+    /// prefix: removing "data_old" must not remove "data".
+    /// </summary>
     private async Task<WslcCatalogResource> ResolveAsync(string resource, string idOrName, CancellationToken ct)
     {
-        var matches = (await ListAsync(resource, ct).ConfigureAwait(false))
-            .Where(candidate => candidate.Id.StartsWith(idOrName, StringComparison.OrdinalIgnoreCase)
-                || idOrName.StartsWith(candidate.Id, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(candidate.Name, idOrName, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
+        var all = await ListAsync(resource, ct).ConfigureAwait(false);
+        var matches = all.Where(candidate => candidate.Name.Equals(idOrName, StringComparison.Ordinal)).ToArray();
+        if (matches.Length == 0 && resource == "network" && idOrName.Length > 0)
+        {
+            matches = [.. all.Where(candidate => candidate.Id.StartsWith(idOrName, StringComparison.OrdinalIgnoreCase))];
+        }
+
         return matches.Length switch
         {
             0 => throw new DockerApiException(StatusCodes.Status404NotFound, $"No such {resource}: {idOrName}"),
@@ -62,7 +61,9 @@ internal sealed class WslcCliResourceCatalog(IWslcCommandRunner runner)
 
     private async Task<IReadOnlyList<WslcCatalogResource>> ListAsync(string resource, CancellationToken ct)
     {
-        var result = await RunAsync([resource, "list", "--format", "json"], ct).ConfigureAwait(false);
+        // Network ids are matched and reported in full; wslc shortens them otherwise.
+        string[] options = resource == "network" ? ["--no-trunc"] : [];
+        var result = await RunAsync([resource, "list", "--format", "json", .. options], ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(result.StandardOutput))
         {
             return [];

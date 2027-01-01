@@ -3,15 +3,12 @@ namespace WslcDockerSocket.Api;
 using System.Text.Json;
 using Contracts;
 using Engine;
-using Streaming;
+using Microsoft.AspNetCore.Http.Features;
 
 internal static partial class DockerApiApplicationExtensions
 {
     private const string ImageHistoryUnsupported =
         "Image history is not supported by the WSLC Docker socket because WSLC reports no per-layer build history.";
-
-    private const string TtyResizeUnsupported =
-        "TTY resize is not supported by the WSLC Docker socket because containers and execs run without a TTY.";
 
     public static IApplicationBuilder UseDockerApiExceptionHandler(this IApplicationBuilder app)
     {
@@ -145,7 +142,20 @@ internal static partial class DockerApiApplicationExtensions
             });
         app.MapPost("/containers/{id}/wait",
             async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
-                await engine.WaitForContainerAsync(id, context.Response, ct).ConfigureAwait(false));
+                await engine.WaitForContainerAsync(id, context.Request.Query["condition"].ToString(), context.Response, ct)
+                    .ConfigureAwait(false));
+        app.MapPost("/containers/{id}/rename",
+            async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
+            {
+                await engine.RenameContainerAsync(id, context.Request.Query["name"].ToString(), ct).ConfigureAwait(false);
+                return Results.StatusCode(StatusCodes.Status204NoContent);
+            });
+        app.MapPost("/containers/{id}/kill",
+            async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
+            {
+                await engine.KillContainerAsync(id, context.Request.Query["signal"].ToString(), ct).ConfigureAwait(false);
+                return Results.StatusCode(StatusCodes.Status204NoContent);
+            });
         app.MapGet("/containers/json",
             async (HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
                 Results.Json(await engine.ListContainersAsync(context.Request.Query, ct).ConfigureAwait(false)));
@@ -153,37 +163,45 @@ internal static partial class DockerApiApplicationExtensions
             Results.Json(await engine.InspectContainerAsync(id, ct).ConfigureAwait(false)));
         app.MapGet("/containers/{id}/logs", WriteLogsAsync);
         app.MapPut("/containers/{id}/archive", CopyArchiveAsync);
-        app.MapPost("/containers/{id}/attach", (HttpContext context) =>
-            DockerStreamOptions.FromQuery(context.Request.Query).IncludeStdin
-                ? DockerResults.Error(StatusCodes.Status501NotImplemented,
-                    "Attach stdin is not supported by the WSLC Docker socket yet.")
-                : DockerResults.Error(StatusCodes.Status501NotImplemented,
-                    "Attach is not supported by the WSLC Docker socket yet."));
-
-        // Containers reject Tty and execs run without one, so there is no TTY whose dimensions could change.
-        app.MapPost("/containers/{id}/resize", () => DockerResults.Error(StatusCodes.Status501NotImplemented, TtyResizeUnsupported));
-        app.MapPost("/exec/{id}/resize", () => DockerResults.Error(StatusCodes.Status501NotImplemented, TtyResizeUnsupported));
+        app.MapMethods("/containers/{id}/archive", ["HEAD"], StatArchiveAsync);
+        app.MapGet("/containers/{id}/archive", DownloadArchiveAsync);
+        // An attach that upgrades the connection never gets here; DockerHijackConnectionHandler takes it over.
+        app.MapPost("/containers/{id}/attach", () => DockerResults.Error(StatusCodes.Status501NotImplemented,
+            "Attach without a connection upgrade is not supported by the WSLC Docker socket."));
+        app.MapPost("/containers/{id}/resize",
+            async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
+            {
+                await engine.ResizeContainerAsync(id, DockerQuery.ReadInt32(context.Request.Query, "h") ?? 0,
+                    DockerQuery.ReadInt32(context.Request.Query, "w") ?? 0, ct).ConfigureAwait(false);
+                return Results.StatusCode(StatusCodes.Status200OK);
+            });
+        app.MapPost("/exec/{id}/resize",
+            async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
+            {
+                await engine.ResizeExecAsync(id, DockerQuery.ReadInt32(context.Request.Query, "h") ?? 0,
+                    DockerQuery.ReadInt32(context.Request.Query, "w") ?? 0, ct).ConfigureAwait(false);
+                return Results.StatusCode(StatusCodes.Status200OK);
+            });
 
         app.MapPost("/containers/{id}/exec",
             async (string id, DockerExecCreateRequest request, WslcDockerEngine engine, CancellationToken ct) =>
-                Results.Json(new { (await engine.CreateExecAsync(id, request, ct).ConfigureAwait(false)).Id },
+                Results.Json(new { Id = await engine.CreateExecAsync(id, request, ct).ConfigureAwait(false) },
                     statusCode: StatusCodes.Status201Created));
         app.MapPost("/exec/{id}/start", StartExecAsync);
-        app.MapGet("/exec/{id}/json", (string id, WslcDockerEngine engine) => Results.Json(engine.InspectExec(id)));
+        app.MapGet("/exec/{id}/json", async (string id, WslcDockerEngine engine, CancellationToken ct) =>
+            Results.Json(await engine.InspectExecAsync(id, ct).ConfigureAwait(false)));
 
         app.MapDelete("/containers/{id}",
             async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
             {
                 await engine
-                    .DeleteContainerAsync(id, DockerQuery.ReadBoolean(context.Request.Query, "force", false), ct)
+                    .DeleteContainerAsync(id, DockerQuery.ReadBoolean(context.Request.Query, "force", false),
+                        DockerQuery.ReadBoolean(context.Request.Query, "v", false), ct)
                     .ConfigureAwait(false);
                 return Results.StatusCode(StatusCodes.Status204NoContent);
             });
 
-        // WSLC exposes no event source, so Docker's event stream cannot be backed by real state transitions.
-        app.MapGet("/events",
-            () => DockerResults.Error(StatusCodes.Status501NotImplemented,
-                "Event streaming is not supported by the WSLC Docker socket because WSLC provides no event source."));
+        app.MapGet("/events", WriteEventsAsync);
 
         app.MapGet("/volumes",
             async (HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
@@ -240,69 +258,118 @@ internal static partial class DockerApiApplicationExtensions
     private static async Task CopyArchiveAsync(string id, HttpContext context, WslcDockerEngine engine,
         CancellationToken ct)
     {
-        if (DockerQuery.ReadBoolean(context.Request.Query, "copyUIDGID", false))
+        // The archive is streamed through, so Kestrel's default cap on request bodies would only limit file sizes.
+        if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
         {
-            throw new DockerApiException(StatusCodes.Status501NotImplemented,
-                "copyUIDGID is not supported by the WSLC Docker socket.");
+            limit.MaxRequestBodySize = null;
         }
 
-        if (DockerQuery.ReadBoolean(context.Request.Query, "noOverwriteDirNonDir", false))
-        {
-            throw new DockerApiException(StatusCodes.Status501NotImplemented,
-                "noOverwriteDirNonDir is not supported by the WSLC Docker socket.");
-        }
-
-        await engine.CopyArchiveToContainerAsync(id, context.Request.Query["path"].ToString(), context.Request.Body, ct)
+        var query = context.Request.Query;
+        await engine.CopyArchiveToContainerAsync(id, query["path"].ToString(),
+                DockerQuery.ReadBoolean(query, "noOverwriteDirNonDir", false),
+                DockerQuery.ReadBoolean(query, "copyUIDGID", false), context.Request.Body, ct)
             .ConfigureAwait(false);
         context.Response.StatusCode = StatusCodes.Status200OK;
+    }
+
+    private static async Task StatArchiveAsync(string id, HttpContext context, WslcDockerEngine engine,
+        CancellationToken ct)
+    {
+        context.Response.Headers[WslcEngineClient.PathStatHeader] = await engine
+            .StatArchiveAsync(id, context.Request.Query["path"].ToString(), ct)
+            .ConfigureAwait(false);
+        context.Response.StatusCode = StatusCodes.Status200OK;
+    }
+
+    private static async Task DownloadArchiveAsync(string id, HttpContext context, WslcDockerEngine engine,
+        CancellationToken ct)
+    {
+        using var archive = await engine.DownloadArchiveAsync(id, context.Request.Query["path"].ToString(), ct)
+            .ConfigureAwait(false);
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "application/x-tar";
+        if (archive.Headers.TryGetValues(WslcEngineClient.PathStatHeader, out var stat))
+        {
+            context.Response.Headers[WslcEngineClient.PathStatHeader] = stat.ToArray();
+        }
+
+        var content = await archive.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await content.CopyToAsync(context.Response.Body, ct).ConfigureAwait(false);
     }
 
     private static async Task PullImageAsync(HttpContext context, WslcDockerEngine engine, CancellationToken ct)
     {
         var image = DockerImageReference.FromPullQuery(context.Request.Query);
-        await engine.PullImageAsync(image, context.Request.Headers["X-Registry-Auth"].ToString(), ct)
-            .ConfigureAwait(false);
+        // Fields only: nothing is sent until the first progress message, so a pull that fails before then, such as
+        // one for a missing image, still gets an error status.
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "application/json";
-        await JsonSerializer.SerializeAsync(context.Response.Body,
-                new { status = $"Downloaded newer image for {image.CanonicalName}" }, DockerJson.Options, ct)
-            .ConfigureAwait(false);
-        await context.Response.WriteAsync("\n", ct).ConfigureAwait(false);
+        try
+        {
+            await engine.PullImageAsync(image, context.Request.Headers["X-Registry-Auth"].ToString(),
+                    (progress, cancellationToken) => WriteJsonLineAsync(context.Response, progress, cancellationToken), ct)
+                .ConfigureAwait(false);
+        }
+        catch (DockerApiException exception) when (context.Response.HasStarted)
+        {
+            // The status has already been sent, so Docker reports a late failure inside the stream.
+            await WriteJsonLineAsync(context.Response,
+                new { errorDetail = new { message = exception.Message }, error = exception.Message }, ct)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private static async ValueTask WriteJsonLineAsync<T>(HttpResponse response, T message, CancellationToken ct)
+    {
+        await JsonSerializer.SerializeAsync(response.Body, message, DockerJson.Options, ct).ConfigureAwait(false);
+        await response.WriteAsync("\n", ct).ConfigureAwait(false);
+        await response.Body.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private static async Task WriteLogsAsync(string id, HttpContext context, WslcDockerEngine engine,
         CancellationToken ct)
     {
-        var options = DockerStreamOptions.FromQuery(context.Request.Query);
-        if (!DockerQuery.ReadBoolean(context.Request.Query, "follow", false))
-        {
-            var frames = await engine.GetLogsAsync(id, follow: false, ct).ConfigureAwait(false);
-            await DockerStreams.WriteFramesAsync(context.Response,
-            [
-                .. frames.Where(frame =>
-                    frame.Stream == DockerStreamType.Stdout ? options.IncludeStdout : options.IncludeStderr)
-            ], ct).ConfigureAwait(false);
-            return;
-        }
-
-        DockerStreams.ConfigureRawStreamResponse(context.Response);
-        await engine.StreamLogsAsync(id, async (frame, cancellationToken) =>
-        {
-            if (frame.Stream == DockerStreamType.Stdout ? options.IncludeStdout : options.IncludeStderr)
-            {
-                await DockerStreams.WriteChunkedFrameAsync(context.Response.Body, frame, cancellationToken)
-                    .ConfigureAwait(false);
-                await context.Response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-        }, ct).ConfigureAwait(false);
-        await DockerStreams.WriteChunkTerminatorAsync(context.Response.Body, ct).ConfigureAwait(false);
-        await context.Response.Body.FlushAsync(ct).ConfigureAwait(false);
+        using var logs = await engine.GetLogsAsync(id, context.Request.Query, ct).ConfigureAwait(false);
+        await RelayAsync(context.Response, logs, ct).ConfigureAwait(false);
     }
 
-    private static async Task StartExecAsync(string id, HttpContext context, WslcDockerEngine engine,
-        CancellationToken ct) => await DockerStreams
-        .WriteFramesAsync(context.Response, await engine.StartExecAsync(id, ct).ConfigureAwait(false), ct)
-        .ConfigureAwait(false);
+    /// <summary>Passes an engine response on as it arrives.</summary>
+    private static async Task RelayAsync(HttpResponse response, HttpResponseMessage source, CancellationToken ct)
+    {
+        response.StatusCode = (int)source.StatusCode;
+        response.ContentType = source.Content.Headers.ContentType?.ToString();
+        // A followed log can stay silent for a long time, and clients wait for the headers before anything else.
+        await response.Body.FlushAsync(ct).ConfigureAwait(false);
+        var content = await source.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await content.CopyToAsync(response.Body, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Serves a start that did not ask to upgrade the connection, such as a detached one. The upgraded ones never get
+    /// here; <c>DockerHijackConnectionHandler</c> takes them over.
+    /// </summary>
+    private static async Task StartExecAsync(string id, DockerExecStartRequest request, HttpContext context,
+        WslcDockerEngine engine, CancellationToken ct)
+    {
+        using var response = await engine.StartExecAsync(id, request, ct).ConfigureAwait(false);
+        await RelayAsync(context.Response, response, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Writes events as plain JSON lines, each flushed as it happens.</summary>
+    private static async Task WriteEventsAsync(HttpContext context, WslcDockerEngine engine, CancellationToken ct)
+    {
+        // Status code and content type are only set as fields here, matching WriteLogsAsync; nothing is sent to
+        // the client until the first event's flush below, so an unsupported filter still surfaces as a normal 501
+        // through the exception middleware instead of a response that already claims 200.
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "application/json";
+        await engine.StreamEventsAsync(context.Request.Query, async (dockerEvent, cancellationToken) =>
+        {
+            await context.Response.WriteAsync(dockerEvent, cancellationToken).ConfigureAwait(false);
+            await context.Response.WriteAsync("\n", cancellationToken).ConfigureAwait(false);
+            await context.Response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }, ct).ConfigureAwait(false);
+    }
 
     [LoggerMessage(LogLevel.Error, "Docker API request {Method} {Path} failed.")]
     static partial void LogDockerApiRequestFailed(this ILogger logger, string method, string path,
@@ -311,19 +378,6 @@ internal static partial class DockerApiApplicationExtensions
     [LoggerMessage(LogLevel.Information, "Docker API request {Method} {Path} returned status code {StatusCode}.")]
     static partial void LogDockerApiRequestStatusCode(this ILogger logger, string method, string path,
         int statusCode);
-}
-
-internal readonly record struct DockerStreamOptions(
-    bool Logs,
-    bool Stream,
-    bool IncludeStdout,
-    bool IncludeStderr,
-    bool IncludeStdin)
-{
-    public static DockerStreamOptions FromQuery(IQueryCollection query) => new(
-        DockerQuery.ReadBoolean(query, "logs", false), DockerQuery.ReadBoolean(query, "stream", false),
-        DockerQuery.ReadBoolean(query, "stdout", true), DockerQuery.ReadBoolean(query, "stderr", true),
-        DockerQuery.ReadBoolean(query, "stdin", false));
 }
 
 internal static class DockerQuery
