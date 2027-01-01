@@ -138,9 +138,12 @@ internal static class WslcCreateOptions
             case ["CMD-SHELL", var script]:
                 command.AddRange(["--health-cmd", script]);
                 break;
+            // wslc only takes a shell command, so each argument is quoted to reach the program unchanged.
+            case ["CMD", _, ..]:
+                command.AddRange(["--health-cmd", string.Join(' ', health.Test.Skip(1).Select(ShellQuote))]);
+                break;
             default:
-                throw Unsupported(
-                    "Only shell-form (CMD-SHELL) health checks are supported by the WSLC Docker socket; wslc has no exec form.");
+                throw Invalid("A health check test must be NONE, CMD-SHELL with one command, or CMD with arguments.");
         }
 
         AddDuration(command, "--health-interval", health.Interval);
@@ -148,6 +151,8 @@ internal static class WslcCreateOptions
         AddDuration(command, "--health-start-period", health.StartPeriod);
         if (health.Retries > 0) command.AddRange(["--health-retries", Text(health.Retries)]);
     }
+
+    private static string ShellQuote(string argument) => "'" + argument.Replace("'", "'\\''") + "'";
 
     private static void AddDevices(List<string> command, List<DockerDeviceRequest>? requests)
     {

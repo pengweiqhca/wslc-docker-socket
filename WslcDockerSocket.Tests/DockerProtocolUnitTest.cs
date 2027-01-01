@@ -71,18 +71,68 @@ public sealed class DockerProtocolUnitTest
     }
 
     [Fact]
-    public void TcpListenerIsOptInAndAtLeastOneListenerIsRequired()
+    public void OnlyTheCurrentUserIsLetInByDefaultAndAtLeastOneListenerIsRequired()
     {
         var defaultOptions = DockerSocketOptions.From(new ConfigurationBuilder().AddInMemoryCollection().Build());
         Assert.False(defaultOptions.EnableTcp);
-        Assert.False(defaultOptions.DisableHyperVTcp);
+        Assert.False(defaultOptions.DisableContainerAccess);
         Assert.False(defaultOptions.DisableNamedPipe);
+        Assert.False(defaultOptions.AllowLocalUsers);
+        Assert.Equal("host.wslc.internal", defaultOptions.ContainerHost);
 
         var noListener = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["WSLC_DOCKER_SOCKET_DISABLE_NAMED_PIPE"] = "true",
-            ["WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP"] = "true",
+            ["WSLC_DOCKER_SOCKET_DISABLE_CONTAINER_ACCESS"] = "true",
         }).Build();
         Assert.Throws<InvalidOperationException>(() => DockerSocketOptions.From(noListener));
+    }
+
+    [Theory]
+    [InlineData("WSLC_DOCKER_SOCKET_DISABLE_CONTAINER_ACCESS")]
+    // The name released versions used keeps turning the listener off.
+    [InlineData("WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP")]
+    public void ContainerAccessCanBeTurnedOff(string name)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { [name] = "true" }).Build();
+
+        Assert.True(DockerSocketOptions.From(configuration).DisableContainerAccess);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1:2375", null, true)]
+    [InlineData("localhost:2375", null, true)]
+    [InlineData("[::1]:2375", null, true)]
+    [InlineData("host.wslc.internal:2375", null, true)]
+    [InlineData("127.0.0.1:2375", "http://127.0.0.1:2375", true)]
+    // A page that rebound its domain to this machine, and pages sending requests here.
+    [InlineData("attacker.example:2375", null, false)]
+    [InlineData("127.0.0.1:2375", "https://attacker.example", false)]
+    [InlineData("127.0.0.1:2375", "null", false)]
+    public void RequestsFromWebPagesAreToldApartFromDockerClients(string host, string? origin, bool expected)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "http";
+        context.Request.Host = new HostString(host);
+        if (origin is not null) context.Request.Headers.Origin = origin;
+
+        Assert.Equal(expected, DockerClientRequest.IsExpected(context.Request, "host.wslc.internal"));
+    }
+
+    [Fact]
+    public async Task ALoopbackPeerOfThisUserIsRecognized()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var local = (System.Net.IPEndPoint)listener.LocalEndpoint;
+        using var client = new System.Net.Sockets.TcpClient();
+        await client.ConnectAsync(local, ct);
+        using var accepted = await listener.AcceptTcpClientAsync(ct);
+
+        Assert.True(LoopbackPeer.IsCurrentUser((System.Net.IPEndPoint)accepted.Client.RemoteEndPoint!, local));
+        // Nothing holds this port, so there is no process to vouch for.
+        Assert.False(LoopbackPeer.IsCurrentUser(new(System.Net.IPAddress.Loopback, 1), local));
     }
 }

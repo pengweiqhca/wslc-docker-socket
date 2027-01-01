@@ -17,7 +17,13 @@
     <!-- Renders the tray icon's emoji in color; GDI+/System.Drawing cannot draw color-font glyphs. -->
     <PackageReference Include="SkiaSharp" />
     <PackageReference Include="Swashbuckle.AspNetCore" Condition="'$(Configuration)' == 'Debug'" />
-    <PackageReference Include="System.Management" />
   </ItemGroup>
+
+  <!-- Native dependencies ship symbol files many times the size of the application itself. -->
+  <Target Name="ExcludeSymbolFilesFromPublish" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Extension)' == '.pdb'" />
+    </ItemGroup>
+  </Target>
 
 </Project>

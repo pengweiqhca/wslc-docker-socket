@@ -98,6 +98,12 @@ internal sealed class WslcEngineClient : IDisposable
     public Task ResizeContainerAsync(string containerId, int height, int width, CancellationToken ct) =>
         ResizeAsync($"/containers/{containerId}", height, width, ct);
 
+    public async Task RenameContainerAsync(string containerId, string name, CancellationToken ct)
+    {
+        using var response = await SendAsync(HttpMethod.Post,
+            $"/containers/{containerId}/rename?name={Uri.EscapeDataString(name)}", null, ct).ConfigureAwait(false);
+    }
+
     /// <summary>Returns the log stream, framed as the container calls for; the caller relays the response.</summary>
     public Task<HttpResponseMessage> LogsAsync(string containerId, QueryString query, CancellationToken ct) =>
         SendAsync(HttpMethod.Get, $"/containers/{containerId}/logs{query.Value}", null, ct);

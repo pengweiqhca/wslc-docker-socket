@@ -144,6 +144,12 @@ internal static partial class DockerApiApplicationExtensions
             async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
                 await engine.WaitForContainerAsync(id, context.Request.Query["condition"].ToString(), context.Response, ct)
                     .ConfigureAwait(false));
+        app.MapPost("/containers/{id}/rename",
+            async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
+            {
+                await engine.RenameContainerAsync(id, context.Request.Query["name"].ToString(), ct).ConfigureAwait(false);
+                return Results.StatusCode(StatusCodes.Status204NoContent);
+            });
         app.MapPost("/containers/{id}/kill",
             async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
             {

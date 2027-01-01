@@ -501,13 +501,34 @@ internal sealed class WslcDockerEngine : IDisposable
             .ToList();
         var inspected = await _containerCatalog.InspectManyAsync([.. visible.Select(container => container.Id)], ct)
             .ConfigureAwait(false);
+        // Compose recreates a container whose listed networks do not carry the ids of the networks it expects.
+        var networkIds = inspected.Values.Any(detail => ToListNetworks(detail).EnumerateObject().Any())
+            ? await _resourceCatalog.ReadNetworkIdsAsync(ct).ConfigureAwait(false)
+            : new Dictionary<string, string>();
         // Labels are only available from inspect, so label filters are applied after the details are read.
         return
         [
             .. visible.Select(container => (Container: container, Detail: Detail(container, inspected)))
                 .Where(entry => filters.MatchesLabels(ToListLabels(entry.Detail)))
-                .Select(entry => ToListResponse(entry.Container, inspected)),
+                .Select(entry => ToListResponse(entry.Container, inspected, networkIds)),
         ];
+    }
+
+    public Task RecoverContainerNamesAsync(CancellationToken ct) => _containerCatalog.RecoverNamesAsync(ct);
+
+    public async Task RenameContainerAsync(string id, string name, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        var newName = name.TrimStart('/');
+        if (newName.Length == 0)
+        {
+            throw new DockerApiException(StatusCodes.Status400BadRequest, "A new name is required.");
+        }
+
+        var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
+        // wslc has no rename. Its own commands resolve the new name afterwards, but its listing keeps the old one.
+        await _engineClient.RenameContainerAsync(container.Id, newName, ct).ConfigureAwait(false);
+        _containerCatalog.Renamed(container.Id, newName);
     }
 
     public async Task<string> CreateExecAsync(string containerId, DockerExecCreateRequest request, CancellationToken ct)
@@ -719,7 +740,7 @@ internal sealed class WslcDockerEngine : IDisposable
         inspected.TryGetValue(container.Id, out var detail) ? detail : default;
 
     private static object ToListResponse(WslcCatalogContainer container,
-        IReadOnlyDictionary<string, JsonElement> inspected)
+        IReadOnlyDictionary<string, JsonElement> inspected, IReadOnlyDictionary<string, string> networkIds)
     {
         var detail = Detail(container, inspected);
         return new
@@ -738,7 +759,7 @@ internal sealed class WslcDockerEngine : IDisposable
                 : container.Status,
             Labels = ToListLabels(detail),
             Ports = ToListPorts(detail),
-            NetworkSettings = new { Networks = ToListNetworks(detail) },
+            NetworkSettings = new { Networks = WithNetworkIds(ToListNetworks(detail), networkIds) },
         };
     }
 
@@ -811,6 +832,17 @@ internal sealed class WslcDockerEngine : IDisposable
         }
 
         return [.. listed];
+    }
+
+    private static JsonObject WithNetworkIds(JsonElement networks, IReadOnlyDictionary<string, string> networkIds)
+    {
+        var result = JsonObject.Create(networks) ?? [];
+        foreach (var (name, endpoint) in result)
+        {
+            if (endpoint is JsonObject settings && networkIds.TryGetValue(name, out var id)) settings["NetworkID"] = id;
+        }
+
+        return result;
     }
 
     private static JsonElement ToListNetworks(JsonElement detail) =>
@@ -933,7 +965,7 @@ internal sealed class WslcDockerEngine : IDisposable
         {
             var isSoleDockerSocketBind = DockerSocketMount.IsSoleDockerSocketBind(request.HostConfig);
             if (!isSoleDockerSocketBind) throw new DockerApiException(StatusCodes.Status501NotImplemented, "Bind mounts, volumes, tmpfs mounts, and Docker socket mounts are not supported by the WSLC Docker socket yet.");
-            if (dockerSocketMountDockerHost is null) throw new DockerApiException(StatusCodes.Status501NotImplemented, "Docker socket mounts are only supported when WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP is not set to true, so the container can reach this engine over TCP instead of a mounted socket.");
+            if (dockerSocketMountDockerHost is null) throw new DockerApiException(StatusCodes.Status501NotImplemented, "Docker socket mounts are only supported when containers may reach this engine over TCP instead of a mounted socket; WSLC_DOCKER_SOCKET_DISABLE_CONTAINER_ACCESS turns that off.");
         }
 
         if (request.NetworkingConfig?.EndpointsConfig is { Count: > 1 }) throw new DockerApiException(StatusCodes.Status501NotImplemented, "Attaching to more than one network at creation time is not supported by the WSLC Docker socket.");

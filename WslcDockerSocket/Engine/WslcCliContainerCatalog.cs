@@ -1,5 +1,6 @@
 namespace WslcDockerSocket.Engine;
 
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Api;
@@ -10,6 +11,29 @@ using Api;
 internal sealed class WslcCliContainerCatalog(IWslcCommandRunner runner)
 {
     private const int MaximumInspectBatchSize = 100;
+
+    // wslc's list keeps the name a container had when its session first saw it, also after a rename.
+    private readonly ConcurrentDictionary<string, string> _renamed = new(StringComparer.OrdinalIgnoreCase);
+
+    public void Renamed(string id, string name) => _renamed[ShortId(id)] = name;
+
+    /// <summary>Learns the names that differ from the listing, which inspect reports.</summary>
+    public async Task RecoverNamesAsync(CancellationToken ct)
+    {
+        var containers = await ListAsync(ct).ConfigureAwait(false);
+        var inspected = await InspectManyAsync([.. containers.Select(container => container.Id)], ct).ConfigureAwait(false);
+        foreach (var container in containers)
+        {
+            if (inspected.TryGetValue(container.Id, out var detail) && detail.TryGetProperty("Name", out var value)
+                && value.ValueKind == JsonValueKind.String && value.GetString()?.TrimStart('/') is { Length: > 0 } name
+                && !name.Equals(container.Name, StringComparison.Ordinal))
+            {
+                Renamed(container.Id, name);
+            }
+        }
+    }
+
+    private static string ShortId(string id) => id.Length > 12 ? id[..12] : id;
 
     public async Task<IReadOnlyList<WslcCatalogContainer>> ListAsync(CancellationToken ct)
     {
@@ -42,7 +66,11 @@ internal sealed class WslcCliContainerCatalog(IWslcCommandRunner runner)
             }
         }
 
-        return containers;
+        return _renamed.IsEmpty
+            ? containers
+            : [.. containers.Select(container => _renamed.TryGetValue(ShortId(container.Id), out var name)
+                ? container with { Name = name }
+                : container)];
     }
 
     /// <summary>

@@ -161,13 +161,16 @@ public sealed class WslcCliDefaultScopeTest
                     + "\"NetworkSettings\":{\"Networks\":{\"bridge\":{\"Gateway\":\"172.17.0.1\",\"IPAddress\":\"172.17.0.3\"}}}}]",
                     string.Empty,
                     0)
-                : throw new Xunit.Sdk.XunitException($"Unexpected command: {string.Join(' ', command)}"));
+                : command.SequenceEqual(["network", "list", "--format", "json", "--no-trunc"])
+                    ? new WslcCommandResult("{\"ID\":\"bridge-id\",\"Name\":\"bridge\"}", string.Empty, 0)
+                    : throw new Xunit.Sdk.XunitException($"Unexpected command: {string.Join(' ', command)}"));
         using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
 
         var listed = Assert.Single(await engine.ListContainersAsync(new QueryCollection(), TestContext.Current.CancellationToken));
         var container = JsonSerializer.SerializeToElement(listed);
 
-        Assert.Equal(2, runner.Commands.Count);
+        // One listing, one batched inspect, and one network listing for the ids.
+        Assert.Equal(3, runner.Commands.Count);
         Assert.Equal("172.17.0.3", container.GetProperty("NetworkSettings").GetProperty("Networks")
             .GetProperty("bridge").GetProperty("IPAddress").GetString());
         var ports = container.GetProperty("Ports");
@@ -285,7 +288,7 @@ public sealed class WslcCliDefaultScopeTest
     {
         var runner = new RecordingRunner(command => command.Take(2).SequenceEqual(["network", "create"])
             ? new WslcCommandResult(string.Empty, string.Empty, 0)
-            : command.SequenceEqual(["network", "list", "--format", "json"])
+            : command.SequenceEqual(["network", "list", "--format", "json", "--no-trunc"])
                 ? new WslcCommandResult("{\"Name\":\"demo-net\",\"Id\":\"net-1\"}", string.Empty, 0)
                 : command.SequenceEqual(["network", "inspect", "demo-net", "--format", "json"])
                     ? new WslcCommandResult("[{\"Id\":\"net-1\",\"Name\":\"demo-net\"}]", string.Empty, 0)
@@ -329,7 +332,7 @@ public sealed class WslcCliDefaultScopeTest
     [Fact]
     public async Task NetworkConnectUsesVerifiedUnqualifiedCliVector()
     {
-        var runner = new RecordingRunner(command => command.SequenceEqual(["network", "list", "--format", "json"])
+        var runner = new RecordingRunner(command => command.SequenceEqual(["network", "list", "--format", "json", "--no-trunc"])
             ? new WslcCommandResult("{\"Name\":\"demo-net\",\"Id\":\"net-1\"}", string.Empty, 0)
             : command.SequenceEqual(["network", "inspect", "demo-net", "--format", "json"])
                 ? new WslcCommandResult("[{\"Id\":\"net-1\",\"Name\":\"demo-net\"}]", string.Empty, 0)
@@ -356,7 +359,7 @@ public sealed class WslcCliDefaultScopeTest
     [Fact]
     public async Task NetworkDisconnectUsesVerifiedUnqualifiedCliVector()
     {
-        var runner = new RecordingRunner(command => command.SequenceEqual(["network", "list", "--format", "json"])
+        var runner = new RecordingRunner(command => command.SequenceEqual(["network", "list", "--format", "json", "--no-trunc"])
             ? new WslcCommandResult("{\"Name\":\"demo-net\",\"Id\":\"net-1\"}", string.Empty, 0)
             : command.SequenceEqual(["network", "inspect", "demo-net", "--format", "json"])
                 ? new WslcCommandResult("[{\"Id\":\"net-1\",\"Name\":\"demo-net\"}]", string.Empty, 0)

@@ -66,6 +66,9 @@ public sealed class ContainerCreateTest
         "--health-cmd|curl -f x|--health-interval|1500000000ns|--health-timeout|2000000000ns|--health-start-period|3000000000ns|--health-retries|4")]
     [InlineData("""{"Test":["NONE"],"Interval":1500000000}""", "--no-healthcheck")]
     [InlineData("""{"Interval":5000000000}""", "--health-interval|5000000000ns")]
+    [InlineData("""{"Test":["CMD","redis-cli","ping"]}""", "--health-cmd|'redis-cli' 'ping'")]
+    // Quoted so that the shell hands each argument to the program as it was.
+    [InlineData("""{"Test":["CMD","test","a b","it's","$HOME;x"]}""", "--health-cmd|'test' 'a b' 'it'\\''s' '$HOME;x'")]
     public async Task HealthCheckBecomesWslcFlags(string health, string flags)
     {
         var command = await CreateAsync(Deserialize($$"""{"Image":"alpine","Healthcheck":{{health}}}"""));
@@ -74,7 +77,6 @@ public sealed class ContainerCreateTest
     }
 
     [Theory]
-    [InlineData("""{"Healthcheck":{"Test":["CMD","curl","-f","x"]}}""", "shell-form")]
     [InlineData("""{"Healthcheck":{"StartInterval":1000}}""", "StartInterval")]
     [InlineData("""{"Volumes":{"/data":{}}}""", "Volumes")]
     [InlineData("""{"NetworkDisabled":true}""", "NetworkDisabled")]
@@ -125,6 +127,7 @@ public sealed class ContainerCreateTest
     [Theory]
     [InlineData("""{"Image":"alpine","WorkingDir":"relative"}""", "absolute path")]
     [InlineData("""{"Image":"alpine","Env":["PATH"]}""", "KEY=value")]
+    [InlineData("""{"Image":"alpine","Healthcheck":{"Test":["CMD"]}}""", "health check test")]
     public async Task InvalidCreateValuesAreRejectedBeforeAnyCliCommand(string json, string message)
     {
         var runner = CreatedContainerRunner();
@@ -144,7 +147,7 @@ public sealed class ContainerCreateTest
     public void ConfiguredSessionWinsOverTheElevationDefault(string configured, string expected)
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection([
-            new("WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP", "true"),
+            new("WSLC_DOCKER_SOCKET_DISABLE_CONTAINER_ACCESS", "true"),
             new("WSLC_DOCKER_SOCKET_SESSION", configured),
         ]).Build();
 

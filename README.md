@@ -43,7 +43,8 @@ dotnet run --project WslcDockerSocket/WslcDockerSocket.csproj --configuration Re
 
 ## Key Features
 
-- **Drop-in pipe name.** Listens on Docker's conventional named pipe by default; loopback TCP is opt-in.
+- **Drop-in pipe name.** Listens on Docker's conventional named pipe by default, for the current user only.
+- **Docker Compose.** `up`, recreating after a change, `logs`, `exec`, and `down` work for services without volumes, bind mounts, or `build`.
 - **Container lifecycle.** Create, start, stop, restart, kill, wait, delete, list, inspect, logs, exec, and copying files in and out.
 - **Foreground containers.** `docker run`, `docker run -it`, `docker attach`, and `docker start -ai` work as they do against dockerd.
 - **Interactive exec.** `docker exec -it` works as it does against dockerd, with resizing and detach keys.
@@ -54,7 +55,7 @@ dotnet run --project WslcDockerSocket/WslcDockerSocket.csproj --configuration Re
 - **Live WSLC state.** Volumes, networks, containers, and images are read from WSLC on demand; nothing is cached or invented.
 - **Event stream.** `GET /events` forwards real lifecycle events from `wslc events`.
 - **Live pull progress.** `docker pull` shows per-layer download and extraction progress.
-- **OpenAPI document** at `/swagger/v1/swagger.json`, with Swagger UI enabled.
+- **OpenAPI document** at `/swagger/v1/swagger.json` with Swagger UI, in Debug builds.
 - **Honest failures** for anything WSLC cannot back.
 
 ---
@@ -62,7 +63,7 @@ dotnet run --project WslcDockerSocket/WslcDockerSocket.csproj --configuration Re
 ## Requirements
 
 - Windows with a working WSLC runtime and `wslc` available on `PATH`. Verified against **WSLC 3.1.0** (`wslc version`). `GET /events` needs 3.0.2 or newer; capabilities, IPv6 networks, and the `always` restart policy need 3.0.5; the `on-failure` and `unless-stopped` restart policies need 3.1.0.
-- **To run a published build:** the ASP.NET Core 10 runtime or newer. Release archives are framework-dependent, so they need `Microsoft.AspNetCore.App` installed, not just the base .NET runtime; the app rolls forward across major versions.
+- **To run a published build:** the .NET 10 **Windows Desktop Runtime** and **ASP.NET Core Runtime** or newer. Release archives are framework-dependent and need both; the ASP.NET Core Runtime alone is not enough, because the tray icon uses Windows Forms. The app rolls forward across major versions.
 - **To build from source:** .NET SDK 10.0.100 or newer (pinned by `global.json`, `rollForward: latestMinor`).
 - A real WSLC installation for the Testcontainers tests; the unit and HTTP contract tests do not need one.
 
@@ -74,23 +75,24 @@ dotnet run --project WslcDockerSocket/WslcDockerSocket.csproj --configuration Re
 | --- | --- | --- |
 | `WSLC_DOCKER_SOCKET_PIPE_NAME` | `docker_engine` | Named pipe to listen on. Cannot be empty. |
 | `WSLC_DOCKER_SOCKET_DISABLE_NAMED_PIPE` | `false` | Set `true` only when no named pipe may be created. |
-| `WSLC_DOCKER_SOCKET_ENABLE_TCP` | `false` | Enables the loopback TCP listener. |
-| `WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP` | `false` | Set `true` to turn off the additional TCP listener on the Hyper-V virtual-switch host IP that WSLC containers can reach. |
-| `WSLC_DOCKER_SOCKET_HYPERV_TCP_ADDRESS` | auto-detected | Overrides Hyper-V host IP detection unless `WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP=true`. |
-| `WSLC_DOCKER_SOCKET_TCP_PORT` | `2375` | TCP port, used only when TCP is enabled. |
+| `WSLC_DOCKER_SOCKET_ENABLE_TCP` | `false` | Keeps the loopback TCP listener when container access is turned off. With container access on, which is the default, the listener exists anyway. |
+| `WSLC_DOCKER_SOCKET_DISABLE_CONTAINER_ACCESS` | `false` | Set `true` to keep containers from reaching the engine. The older name `WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP` still works. |
+| `WSLC_DOCKER_SOCKET_CONTAINER_HOST` | `host.wslc.internal` | Name under which containers reach the loopback address. Change it if `hostLoopback` is changed in the wslc settings. |
+| `WSLC_DOCKER_SOCKET_ALLOW_LOCAL_USERS` | `false` | Set `true` to let other accounts on this machine use the pipe and the TCP port. |
+| `WSLC_DOCKER_SOCKET_TCP_PORT` | `2375` | Port of the loopback TCP listener. |
 | `WSLC_DOCKER_SOCKET_SESSION` | `wslc-cli-{account}` when elevated, otherwise unset | WSLC session every command runs in. Set it empty to let wslc pick the session for the current process. |
 
 Settings can be supplied as environment variables, command-line switches, or an optional `appsettings.user.json` beside the executable, which is reloaded when it changes.
 
-At least one listener must remain enabled; disabling the pipe while both TCP listeners are disabled fails at startup.
+At least one listener must remain enabled; disabling the pipe while container access is off and TCP is not enabled fails at startup.
 
 > [!WARNING]
-> TCP is unauthenticated Docker-engine access, and the adapter performs no authentication of its own. Do not expose or port-forward it to an untrusted network.
+> The TCP port is unauthenticated Docker-engine access. It is bound to `127.0.0.1` only, refuses processes of other accounts unless local users are allowed, and refuses requests that a web page could send. Do not forward it to a network.
 
 ```pwsh
-$env:WSLC_DOCKER_SOCKET_TCP_PORT = '2375'                    # optional; this is the default
-# $env:WSLC_DOCKER_SOCKET_HYPERV_TCP_ADDRESS = '172.27.192.1' # optional override if auto-detection is wrong
-# $env:WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP = 'true'          # optional; turns the listener off
+$env:WSLC_DOCKER_SOCKET_TCP_PORT = '2375'                       # optional; this is the default
+# $env:WSLC_DOCKER_SOCKET_DISABLE_CONTAINER_ACCESS = 'true'    # optional; containers cannot reach the engine
+# $env:WSLC_DOCKER_SOCKET_ALLOW_LOCAL_USERS = 'true'           # optional; other accounts on this machine
 ```
 
 ---
@@ -101,7 +103,7 @@ $env:WSLC_DOCKER_SOCKET_TCP_PORT = '2375'                    # optional; this is
 $env:DOCKER_HOST = 'npipe://./pipe/docker_engine'
 ```
 
-In test code, set `TestcontainersSettings.ResourceReaperPrivilegedModeEnabled = false;` because WSLC does not support privileged containers. Unless `WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP=true`, a request that only mounts `/var/run/docker.sock` (for example Ryuk) is translated into `DOCKER_HOST=tcp://<hyper-v-host-ip>:<tcp-port>` inside that container. This keeps Ryuk cleanup enabled without exposing the adapter on a broader network.
+In test code, set `TestcontainersSettings.ResourceReaperPrivilegedModeEnabled = false;` because WSLC does not support privileged containers. A request that only mounts `/var/run/docker.sock` (for example Ryuk) is translated into `DOCKER_HOST=tcp://host.wslc.internal:<tcp-port>` inside that container, unless container access is turned off. The name resolves to the loopback address of this machine, so Ryuk cleanup works without exposing the adapter on any network.
 
 ---
 
@@ -113,7 +115,7 @@ Available on both unversioned and `/v{major}.{minor}` paths:
 | --- | --- |
 | System | `GET/HEAD /_ping`, `GET /version`, `GET /info`, `GET /events` |
 | Images | `GET /images/json`, `GET /images/{name}/json`, `POST /images/create` |
-| Containers | `POST /containers/create`, `.../start`, `.../stop`, `.../restart`, `.../kill`, `.../wait`, `.../attach`, `.../resize`, `GET /containers/json`, `GET /containers/{id}/json`, `GET /containers/{id}/logs`, `HEAD`/`GET`/`PUT /containers/{id}/archive`, `DELETE /containers/{id}` |
+| Containers | `POST /containers/create`, `.../start`, `.../stop`, `.../restart`, `.../rename`, `.../kill`, `.../wait`, `.../attach`, `.../resize`, `GET /containers/json`, `GET /containers/{id}/json`, `GET /containers/{id}/logs`, `HEAD`/`GET`/`PUT /containers/{id}/archive`, `DELETE /containers/{id}` |
 | Exec | `POST /containers/{id}/exec`, `POST /exec/{id}/start`, `POST /exec/{id}/resize`, `GET /exec/{id}/json` |
 | Volumes | `GET /volumes`, `GET /volumes/{name}` |
 | Networks | `GET /networks`, `GET /networks/{id}`, `POST /networks/create`, `POST /networks/{id}/connect`, `POST /networks/{id}/disconnect`, `DELETE /networks/{id}` |
@@ -131,14 +133,14 @@ These return a Docker-style `501 Not Implemented` with the reason in the message
 | `GET /events` filters other than `container`, `event`, `image`, `label`, `network`, `type`, and `volume` | They cannot be passed on, and ignoring one would return events the client asked to leave out. |
 | `GET /images/{name}/history` | WSLC reports no per-layer build history. Inspect exposes only layer digests, without the per-layer command, size, or timestamp Docker's response requires. |
 | Bind, volume, and tmpfs mounts | Mount semantics are not mapped. |
-| Docker-socket mounts | Unsupported in general; only the sole `/var/run/docker.sock` mount shape is translated to `DOCKER_HOST=tcp://...` unless `WSLC_DOCKER_SOCKET_DISABLE_HYPERV_TCP=true`. |
+| Docker-socket mounts | Unsupported in general; only the sole `/var/run/docker.sock` mount shape is translated to `DOCKER_HOST=tcp://...`, unless container access is turned off. |
 | `host`/`none` network modes, `container:<id>` network sharing | wslc has no equivalent to joining another container's network namespace or opting out of networking entirely. |
 | Attaching to more than one network at container creation, container links (`Links`), IPv6 endpoint addresses | wslc's `container create`/`network connect` take a single `--network`/`--ip`/`--network-alias` set; it has no `--link` equivalent for `container create` and no IPv6 address assignment option. |
 | Attachable custom networks, more than one IPAM config block per network | `wslc network create` has no `--attachable` switch, and only a single `--subnet`/`--gateway`/`--ip-range` set. |
 | Privileged containers and execs | Not mapped. |
 | Environment entries without `=` at container creation | Docker uses them to unset a variable, which wslc cannot do. Passing the bare name on would copy the adapter's own value into the container. |
 | `Volumes`, `NetworkDisabled`, and `HostConfig` settings such as `ExtraHosts`, `Init`, `SecurityOpt`, `Sysctls`, `Devices`, `GroupAdd`, `ReadonlyRootfs`, `PidMode`, CPU shares/quota/sets, or `PidsLimit` | wslc has no flag for them, and dropping one would start a container that behaves differently from the request. |
-| Exec-form (`CMD`) health checks and `Healthcheck.StartInterval` | wslc only takes a shell command and has no start interval. |
+| `Healthcheck.StartInterval` | wslc has no start interval. |
 | `DeviceRequests` other than all GPUs | wslc only has `--gpus all`. |
 | `POST /containers/{id}/attach` without a connection upgrade, and `.../attach/ws` | Only the upgraded attach that Docker's CLI and SDKs send is served. |
 | Multiple host bindings per container port, host-IP-specific and IPv6 bindings, protocols other than TCP/UDP | WSLC publishing cannot express them. |
@@ -179,7 +181,7 @@ Note that a logon task only helps after logon. An adapter started as a service a
 
 **Creating from a missing image.** Containers are created with `--pull never`, so a missing image is answered with `404`, as Docker does. `docker run` and `docker create` then pull it themselves, showing progress, and retry.
 
-**Container settings.** The working directory, user, domain name, stop signal and timeout, open stdin, and shell-form health check become the matching `wslc container create` flags, as do the restart policy, capabilities, memory, CPUs, shared memory size, ulimits, DNS settings, `PublishAllPorts`, and a request for all GPUs. As in Docker, a restart policy cannot be combined with `AutoRemove`.
+**Container settings.** The working directory, user, domain name, stop signal and timeout, open stdin, and health check become the matching `wslc container create` flags, as do the restart policy, capabilities, memory, CPUs, shared memory size, ulimits, DNS settings, `PublishAllPorts`, and a request for all GPUs. wslc takes a health check as a shell command only, so the arguments of a `CMD` check are quoted into one, which needs `/bin/sh` in the image. As in Docker, a restart policy cannot be combined with `AutoRemove`.
 
 **Reaching dockerd.** Each connection to the dockerd inside the WSLC session is a `wslc system session run docker system dial-stdio` process. The container is resolved through wslc first, so only containers wslc knows are served, and only known fields and parameters are passed on. Containers are still created, started, stopped, killed, and removed through wslc, which owns their published ports.
 
@@ -197,6 +199,10 @@ Note that a logon task only helps after logon. An adapter started as a service a
 **Removing volumes.** `DELETE /containers/{id}?v=true` adds `--volumes`, which removes the container's anonymous volumes along with it.
 
 **Archive upload.** `wslc container cp -` cuts off an archive that arrives through a pipe, so `PUT /containers/{id}/archive` is forwarded to the dockerd inside the session, together with `noOverwriteDirNonDir` and `copyUIDGID`; `HEAD` on the same path, which `docker cp` asks first, is forwarded too. The tar is streamed, never extracted on the host or buffered to disk, and has no size limit. `GET` on the path copies out of the container the same way. Paths must be absolute and free of control characters.
+
+**Renaming.** wslc has no rename, so `POST /containers/{id}/rename` is forwarded to dockerd. wslc's commands resolve the new name afterwards, but its listing keeps the old one; the adapter remembers the new name and reads it again from inspect when it starts. `wslc container list` itself keeps showing the old name until the WSLC session restarts.
+
+**Networks.** A volume or network is matched by its exact name, and a network also by the start of its id. Listed containers carry the ids of their networks, without which Compose would recreate them on every `up`.
 
 **Ephemeral ports.** WSLC requires an explicit nonzero host port, so a Docker request for port `0` or an unspecified host port has a free TCP port allocated before the publish argument is built.
 
@@ -243,7 +249,8 @@ Because the tests bind a named pipe, an interrupted run can leave a host process
 ## Security and limitations
 
 - Intended for local development and experimentation.
-- The adapter authenticates nothing. Anyone able to reach the pipe or the TCP port has full control over WSLC containers, including creating new ones.
+- The adapter authenticates nothing. The named pipe and the TCP port are limited to the account it runs as, and any process of that account, including a container that reaches the TCP port, has full control over WSLC containers.
+- The TCP check relies on WSLC carrying container connections in a process of the same account, as it did on the machine this was verified on. If containers are refused, the log says so; `WSLC_DOCKER_SOCKET_ALLOW_LOCAL_USERS=true` lifts the check.
 - Docker API coverage is partial by design; see the limits above.
 - Client UIs will show gaps for data WSLC does not expose.
 
