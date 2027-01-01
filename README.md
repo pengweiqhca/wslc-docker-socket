@@ -1,5 +1,7 @@
 # wslc-docker-socket
 
+[简体中文](README.zh-CN.md) | English
+
 `wslc-docker-socket` exposes a Docker Remote API surface over a Windows named pipe (or loopback TCP), backed by [Microsoft WSL Containers (WSLC)](https://learn.microsoft.com/windows/wsl/containers/). It lets ordinary Docker clients — Docker CLI, Docker.DotNet, Testcontainers .NET, Portainer, container tooling in editors — manage Linux containers on Windows without a Docker daemon.
 
 > [!IMPORTANT]
@@ -265,4 +267,3 @@ MIT.
 ## Acknowledgements
 
 - Built on [Microsoft WSL Containers](https://learn.microsoft.com/windows/wsl/containers/).
-- README structure inspired by [socktainer](https://github.com/socktainer/socktainer), which does the same job for Apple's containerization libraries on macOS.
