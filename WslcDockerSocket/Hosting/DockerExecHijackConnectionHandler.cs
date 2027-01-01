@@ -33,9 +33,10 @@ internal sealed class DockerExecHijackConnectionHandler(WslcDockerEngine engine)
             {
                 readResult = await input.ReadAsync(connection.ConnectionClosed).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (connection.ConnectionClosed.IsCancellationRequested)
+            catch (Exception exception) when (exception is ConnectionResetException
+                                              || (exception is OperationCanceledException && connection.ConnectionClosed.IsCancellationRequested))
             {
-                return; // Closed before it sent a request, which is not an error.
+                return; // Closed or reset before it sent a request, which is not an error.
             }
 
             var buffer = readResult.Buffer;

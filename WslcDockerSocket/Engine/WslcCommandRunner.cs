@@ -13,8 +13,6 @@ internal interface IWslcCommandRunner
 {
     Task<WslcCommandResult> RunAsync(IReadOnlyList<string> command, CancellationToken ct);
 
-    Task<WslcCommandResult> RunWithStandardInputAsync(IReadOnlyList<string> command, Stream input, CancellationToken ct);
-
     Task StreamAsync(IReadOnlyList<string> command, Func<DockerOutputFrame, CancellationToken, ValueTask> writeFrameAsync,
         CancellationToken ct);
 
@@ -92,47 +90,6 @@ internal sealed class WslcCommandRunner(string? session = null) : IWslcCommandRu
 
             return new WslcCommandResult(output.Value, error.Value, process.ExitCode);
         }
-    }
-
-    public async Task<WslcCommandResult> RunWithStandardInputAsync(IReadOnlyList<string> command, Stream input, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(command);
-        ArgumentNullException.ThrowIfNull(input);
-
-        using var process = Start(BuildArguments(command, session), redirectStandardInput: true);
-        var standardOutput = ReadBoundedAsync(process.StandardOutput);
-        var standardError = ReadBoundedAsync(process.StandardError);
-        try
-        {
-            await input.CopyToAsync(process.StandardInput.BaseStream, ct).ConfigureAwait(false);
-            await process.StandardInput.BaseStream.FlushAsync(ct).ConfigureAwait(false);
-            process.StandardInput.Close();
-            await process.WaitForExitAsync(ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            Kill(process);
-            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-            await Task.WhenAll(standardOutput, standardError).ConfigureAwait(false);
-            throw;
-        }
-        catch
-        {
-            Kill(process);
-            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-            await Task.WhenAll(standardOutput, standardError).ConfigureAwait(false);
-            throw;
-        }
-
-        var output = await standardOutput.ConfigureAwait(false);
-        var error = await standardError.ConfigureAwait(false);
-        if (output.ExceededLimit || error.ExceededLimit)
-        {
-            throw new DockerApiException(StatusCodes.Status500InternalServerError,
-                $"wslc command output exceeds the {MaximumOutputCharacters} character buffering limit.");
-        }
-
-        return new WslcCommandResult(output.Value, error.Value, process.ExitCode);
     }
 
     public async Task StreamAsync(IReadOnlyList<string> command,

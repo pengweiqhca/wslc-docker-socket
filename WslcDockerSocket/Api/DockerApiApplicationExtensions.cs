@@ -3,6 +3,7 @@ namespace WslcDockerSocket.Api;
 using System.Text.Json;
 using Contracts;
 using Engine;
+using Microsoft.AspNetCore.Http.Features;
 using Streaming;
 
 internal static partial class DockerApiApplicationExtensions
@@ -153,6 +154,7 @@ internal static partial class DockerApiApplicationExtensions
             Results.Json(await engine.InspectContainerAsync(id, ct).ConfigureAwait(false)));
         app.MapGet("/containers/{id}/logs", WriteLogsAsync);
         app.MapPut("/containers/{id}/archive", CopyArchiveAsync);
+        app.MapMethods("/containers/{id}/archive", ["HEAD"], StatArchiveAsync);
         app.MapPost("/containers/{id}/attach", (HttpContext context) =>
             DockerStreamOptions.FromQuery(context.Request.Query).IncludeStdin
                 ? DockerResults.Error(StatusCodes.Status501NotImplemented,
@@ -245,19 +247,25 @@ internal static partial class DockerApiApplicationExtensions
     private static async Task CopyArchiveAsync(string id, HttpContext context, WslcDockerEngine engine,
         CancellationToken ct)
     {
-        if (DockerQuery.ReadBoolean(context.Request.Query, "copyUIDGID", false))
+        // The archive is streamed through, so Kestrel's default cap on request bodies would only limit file sizes.
+        if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
         {
-            throw new DockerApiException(StatusCodes.Status501NotImplemented,
-                "copyUIDGID is not supported by the WSLC Docker socket.");
+            limit.MaxRequestBodySize = null;
         }
 
-        if (DockerQuery.ReadBoolean(context.Request.Query, "noOverwriteDirNonDir", false))
-        {
-            throw new DockerApiException(StatusCodes.Status501NotImplemented,
-                "noOverwriteDirNonDir is not supported by the WSLC Docker socket.");
-        }
+        var query = context.Request.Query;
+        await engine.CopyArchiveToContainerAsync(id, query["path"].ToString(),
+                DockerQuery.ReadBoolean(query, "noOverwriteDirNonDir", false),
+                DockerQuery.ReadBoolean(query, "copyUIDGID", false), context.Request.Body, ct)
+            .ConfigureAwait(false);
+        context.Response.StatusCode = StatusCodes.Status200OK;
+    }
 
-        await engine.CopyArchiveToContainerAsync(id, context.Request.Query["path"].ToString(), context.Request.Body, ct)
+    private static async Task StatArchiveAsync(string id, HttpContext context, WslcDockerEngine engine,
+        CancellationToken ct)
+    {
+        context.Response.Headers[WslcEngineClient.PathStatHeader] = await engine
+            .StatArchiveAsync(id, context.Request.Query["path"].ToString(), ct)
             .ConfigureAwait(false);
         context.Response.StatusCode = StatusCodes.Status200OK;
     }

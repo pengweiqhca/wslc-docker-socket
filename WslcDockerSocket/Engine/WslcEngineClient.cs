@@ -17,16 +17,18 @@ internal sealed record ExecAttachment(EngineStream Stream, byte[] Head, byte[] R
 }
 
 /// <summary>
-/// Drives execs through the Docker Engine API of the dockerd inside the WSLC session, because
-/// <c>wslc container exec</c> cannot serve an interactive one. Only the fields listed here are passed on.
+/// Calls the Docker Engine API of the dockerd inside the WSLC session for what the wslc CLI cannot serve:
+/// <c>wslc container exec</c> has no interactive mode over pipes, and <c>wslc container cp</c> cuts off an archive
+/// read from one. Only the requests and fields listed here are passed on.
 /// </summary>
-internal sealed class WslcExecClient : IDisposable
+internal sealed class WslcEngineClient : IDisposable
 {
+    public const string PathStatHeader = "X-Docker-Container-Path-Stat";
     private const int MaximumHeadBytes = 16 * 1024;
     private readonly IWslcCommandRunner _runner;
     private readonly HttpClient _http;
 
-    public WslcExecClient(IWslcCommandRunner runner)
+    public WslcEngineClient(IWslcCommandRunner runner)
     {
         _runner = runner;
         _http = new HttpClient(new SocketsHttpHandler
@@ -34,12 +36,41 @@ internal sealed class WslcExecClient : IDisposable
             ConnectCallback = (_, _) => ValueTask.FromResult<Stream>(runner.ConnectEngine()),
             // Each connection is a wslc process, so idle ones are not kept for long.
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
-        }) { BaseAddress = new Uri("http://engine") };
+        })
+        {
+            BaseAddress = new Uri("http://engine"),
+            // An archive upload takes as long as it takes; requests end with their caller's cancellation.
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
     }
 
     public void Dispose() => _http.Dispose();
 
-    public async Task<string> CreateAsync(string containerId, DockerExecCreateRequest request, CancellationToken ct)
+    /// <summary>Streams a tar archive into a directory of the container.</summary>
+    public async Task UploadArchiveAsync(string containerId, string path, bool noOverwriteDirNonDir, bool copyUidGid,
+        Stream archive, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Put, ArchivePath(containerId, path)
+            + (noOverwriteDirNonDir ? "&noOverwriteDirNonDir=true" : string.Empty)
+            + (copyUidGid ? "&copyUIDGID=true" : string.Empty));
+        request.Content = new StreamContent(archive);
+        request.Content.Headers.ContentType = new("application/x-tar");
+        // Lets the engine refuse, for example a missing path, before the archive is on its way.
+        request.Headers.ExpectContinue = true;
+        using var response = await SendAsync(request, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Returns the engine's description of a path, in the form it puts into its response header.</summary>
+    public async Task<string> StatArchiveAsync(string containerId, string path, CancellationToken ct)
+    {
+        using var response = await SendAsync(HttpMethod.Head, ArchivePath(containerId, path), null, ct)
+            .ConfigureAwait(false);
+        return response.Headers.TryGetValues(PathStatHeader, out var values)
+            ? values.First()
+            : throw Unreachable($"no {PathStatHeader} header in the response");
+    }
+
+    public async Task<string> CreateExecAsync(string containerId, DockerExecCreateRequest request, CancellationToken ct)
     {
         var body = new
         {
@@ -60,24 +91,24 @@ internal sealed class WslcExecClient : IDisposable
         return created.GetProperty("Id").GetString()!;
     }
 
-    public async Task<JsonElement> InspectAsync(string execId, CancellationToken ct)
+    public async Task<JsonElement> InspectExecAsync(string execId, CancellationToken ct)
     {
         using var response = await SendAsync(HttpMethod.Get, $"/exec/{execId}/json", null, ct).ConfigureAwait(false);
         return await ReadJsonAsync(response, ct).ConfigureAwait(false);
     }
 
-    public async Task ResizeAsync(string execId, int height, int width, CancellationToken ct)
+    public async Task ResizeExecAsync(string execId, int height, int width, CancellationToken ct)
     {
         var path = string.Create(CultureInfo.InvariantCulture, $"/exec/{execId}/resize?h={height}&w={width}");
         using var response = await SendAsync(HttpMethod.Post, path, null, ct).ConfigureAwait(false);
     }
 
     /// <summary>Starts an exec for a client that did not ask to upgrade the connection; the caller relays the response.</summary>
-    public Task<HttpResponseMessage> StartAsync(string execId, DockerExecStartRequest request, CancellationToken ct) =>
+    public Task<HttpResponseMessage> StartExecAsync(string execId, DockerExecStartRequest request, CancellationToken ct) =>
         SendAsync(HttpMethod.Post, $"/exec/{execId}/start", StartBody(request), ct);
 
     /// <summary>Starts an exec on a connection of its own, which then carries the exec's input and output.</summary>
-    public async Task<ExecAttachment> AttachAsync(string execId, DockerExecStartRequest request, CancellationToken ct)
+    public async Task<ExecAttachment> AttachExecAsync(string execId, DockerExecStartRequest request, CancellationToken ct)
     {
         var stream = _runner.ConnectEngine();
         try
@@ -159,6 +190,11 @@ internal sealed class WslcExecClient : IDisposable
             request.Content.Headers.ContentType = new("application/json");
         }
 
+        return await SendAsync(request, ct).ConfigureAwait(false);
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
         HttpResponseMessage response;
         try
         {
@@ -172,10 +208,15 @@ internal sealed class WslcExecClient : IDisposable
         if (response.IsSuccessStatusCode) return response;
         using (response)
         {
+            var message = ReadErrorMessage(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            // A refused HEAD request has no body to explain itself.
             throw new DockerApiException((int)response.StatusCode,
-                ReadErrorMessage(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false)));
+                message.Length > 0 ? message : response.ReasonPhrase ?? "Request failed");
         }
     }
+
+    private static string ArchivePath(string containerId, string path) =>
+        $"/containers/{containerId}/archive?path={Uri.EscapeDataString(path)}";
 
     private static async Task<JsonElement> ReadJsonAsync(HttpResponseMessage response, CancellationToken ct)
     {

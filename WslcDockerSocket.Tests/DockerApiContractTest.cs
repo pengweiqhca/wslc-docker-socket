@@ -135,6 +135,18 @@ public sealed class DockerApiContractTest(IHttpClientFactory factory)
     }
 
     [Theory]
+    [InlineData("HEAD", "?path=/tmp")]
+    [InlineData("PUT", "?path=/tmp&noOverwriteDirNonDir=true&copyUIDGID=true")]
+    public async Task ArchiveRequestsForAMissingContainerReturnNotFound(string method, string query)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var response = await _client.SendAsync(
+            new HttpRequestMessage(new HttpMethod(method), "/v1.43/containers/not-created/archive" + query), ct);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Theory]
     [InlineData("/v1.43/images/mysql/history")]
     [InlineData("/images/mysql/history")]
     // A namespaced repository keeps its slashes in the request path.

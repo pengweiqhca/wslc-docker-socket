@@ -112,7 +112,7 @@ Available on both unversioned and `/v{major}.{minor}` paths:
 | --- | --- |
 | System | `GET/HEAD /_ping`, `GET /version`, `GET /info`, `GET /events` |
 | Images | `GET /images/json`, `GET /images/{name}/json`, `POST /images/create` |
-| Containers | `POST /containers/create`, `.../start`, `.../stop`, `.../restart`, `.../wait`, `GET /containers/json`, `GET /containers/{id}/json`, `GET /containers/{id}/logs`, `PUT /containers/{id}/archive`, `DELETE /containers/{id}` |
+| Containers | `POST /containers/create`, `.../start`, `.../stop`, `.../restart`, `.../wait`, `GET /containers/json`, `GET /containers/{id}/json`, `GET /containers/{id}/logs`, `HEAD`/`PUT /containers/{id}/archive`, `DELETE /containers/{id}` |
 | Exec | `POST /containers/{id}/exec`, `POST /exec/{id}/start`, `POST /exec/{id}/resize`, `GET /exec/{id}/json` |
 | Volumes | `GET /volumes`, `GET /volumes/{name}` |
 | Networks | `GET /networks`, `GET /networks/{id}`, `POST /networks/create`, `POST /networks/{id}/connect`, `POST /networks/{id}/disconnect`, `DELETE /networks/{id}` |
@@ -144,7 +144,7 @@ These return a Docker-style `501 Not Implemented` with the reason in the message
 | `POST /containers/{id}/attach` | Not implemented, with or without stdin. Use `GET /containers/{id}/logs` for output. |
 | Multiple host bindings per container port, host-IP-specific and IPv6 bindings, protocols other than TCP/UDP | WSLC publishing cannot express them. |
 | Registry credentials | WSLC's `image pull` has no authentication option. |
-| `copyUIDGID`, `noOverwriteDirNonDir` on archive upload | WSLC's copy cannot honour them. |
+| `GET /containers/{id}/archive` (copying out of a container) | Not implemented. |
 
 Registry auth is classified locally before any CLI call: an anonymous envelope (absent, literal `null`, or JSON whose credential fields are all empty) is accepted for pulls; a malformed value is rejected with `400`; username/password and identity/registry tokens are rejected with `501` and are never logged or forwarded.
 
@@ -154,7 +154,7 @@ Unknown endpoints return Docker's `404` shape with `endpoint not implemented: <m
 
 ## How it maps onto WSLC
 
-All state comes from the `wslc` CLI. Exec is the one feature that goes past it, to the dockerd inside the session.
+All state comes from the `wslc` CLI. Exec and archive upload go past it, to the dockerd inside the session.
 
 **Sessions.** wslc derives its default session name from the account *and* the elevation level, so an elevated process gets a separate `wslc-cli-admin-<account>` session with its own containers. An elevated adapter therefore selects `wslc-cli-<account>` explicitly, and an unelevated one leaves the choice to wslc, which picks that same session, so both see the same containers. `WSLC_DOCKER_SOCKET_SESSION` overrides either. `--session` is passed before the subcommand, since wslc rejects it afterwards. An unelevated process cannot attach to an elevated session at all: that fails with `ERROR_ELEVATION_REQUIRED`.
 
@@ -183,16 +183,16 @@ Note that a logon task only helps after logon. An adapter started as a service a
 
 **Container settings.** The working directory, user, domain name, stop signal and timeout, open stdin, and shell-form health check become the matching `wslc container create` flags, as do the restart policy, capabilities, memory, CPUs, shared memory size, ulimits, DNS settings, `PublishAllPorts`, and a request for all GPUs. As in Docker, a restart policy cannot be combined with `AutoRemove`.
 
-**Exec.** `wslc container exec` cannot serve an interactive exec over pipes, so the exec endpoints talk to the dockerd inside the WSLC session instead. Each connection is a `wslc system session run docker system dial-stdio` process. The container is resolved through wslc first, only the documented exec fields are passed on, privileged execs are rejected, and only an id of the engine's own shape is put into a request path. An upgraded `POST /exec/{id}/start` is relayed byte for byte in both directions, so terminals, input, resizing, detach keys, and exit codes behave as with dockerd. As with Docker, a client that disconnects does not stop the command in the container.
+**Exec.** `wslc container exec` cannot serve an interactive exec over pipes, so the exec endpoints talk to the dockerd inside the WSLC session too. Each connection to it is a `wslc system session run docker system dial-stdio` process. The container is resolved through wslc first, only the documented exec fields are passed on, privileged execs are rejected, and only an id of the engine's own shape is put into a request path. An upgraded `POST /exec/{id}/start` is relayed byte for byte in both directions, so terminals, input, resizing, detach keys, and exit codes behave as with dockerd. As with Docker, a client that disconnects does not stop the command in the container.
 
 > [!NOTE]
-> WSLC does not document access to its dockerd. A release that drops the session's `docker` CLI or `system session run` would break exec and nothing else.
+> WSLC does not document access to its dockerd. A release that drops the session's `docker` CLI or `system session run` would break exec and archive upload, and nothing else.
 
 **Named pipe.** The pipe is created in message mode, as dockerd's is. Over a named pipe Docker's clients signal the end of their input with an empty message, without which `docker exec -i` would never see its input end.
 
 **Removing volumes.** `DELETE /containers/{id}?v=true` adds `--volumes`, which removes the container's anonymous volumes along with it.
 
-**Archive upload.** `PUT /containers/{id}/archive` streams the raw request body into `wslc container cp - <id>:<path>`. The tar is never extracted on the host or buffered to disk, which avoids both path-traversal exposure and unbounded memory use. Destination paths must be absolute and free of control characters.
+**Archive upload.** `wslc container cp -` cuts off an archive that arrives through a pipe, so `PUT /containers/{id}/archive` is forwarded to the dockerd inside the session, together with `noOverwriteDirNonDir` and `copyUIDGID`; `HEAD` on the same path, which `docker cp` asks first, is forwarded too. The tar is streamed, never extracted on the host or buffered to disk, and has no size limit. Destination paths must be absolute and free of control characters.
 
 **Ephemeral ports.** WSLC requires an explicit nonzero host port, so a Docker request for port `0` or an unspecified host port has a free TCP port allocated before the publish argument is built.
 

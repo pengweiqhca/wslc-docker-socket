@@ -867,25 +867,6 @@ public sealed class WslcCliDefaultScopeTest
     }
 
     [Fact]
-    public async Task ArchiveUploadStreamsRawTarToTheCanonicalContainerId()
-    {
-        var archive = "archive-payload"u8.ToArray();
-        var runner = new RecordingRunner(command => command.SequenceEqual(["container", "list", "-a", "--format", "json"])
-            ? new WslcCommandResult("{\"Id\":\"container-1\",\"Name\":\"demo\",\"Image\":\"redis\",\"State\":2}", string.Empty, 0)
-            : command.SequenceEqual(["container", "cp", "-", "container-1:/target"])
-                ? new WslcCommandResult(string.Empty, string.Empty, 0)
-                : throw new Xunit.Sdk.XunitException($"Unexpected command: {string.Join(' ', command)}"));
-        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-
-        await engine.CopyArchiveToContainerAsync("demo", "/target", new MemoryStream(archive), TestContext.Current.CancellationToken);
-
-        Assert.Equal(["container", "list", "-a", "--format", "json"], runner.Commands[0]);
-        Assert.Equal(["container", "cp", "-", "container-1:/target"], runner.Commands[1]);
-        Assert.Equal(archive, Assert.Single(runner.StandardInputs));
-        AssertDefaultScope(runner);
-    }
-
-    [Fact]
     public async Task ImageCatalogTakesExactSizeAndCreatedFromOneBatchedInspect()
     {
         var runner = new RecordingRunner(command => command.SequenceEqual(["image", "list", "--format", "json"])
@@ -1003,23 +984,13 @@ public sealed class WslcCliDefaultScopeTest
         public EngineStream ConnectEngine() => Engine?.Invoke() ?? throw new InvalidOperationException("No engine.");
 
         public List<IReadOnlyList<string>> Commands { get; } = [];
-        public List<byte[]> StandardInputs { get; } = [];
+
 
         public Task<WslcCommandResult> RunAsync(IReadOnlyList<string> command, CancellationToken ct)
         {
             // Image listing inspects images concurrently, so recording must be thread safe.
             lock (Commands) Commands.Add([.. command]);
             return Task.FromResult(resultFactory(command));
-        }
-
-        public async Task<WslcCommandResult> RunWithStandardInputAsync(IReadOnlyList<string> command, Stream input,
-            CancellationToken ct)
-        {
-            Commands.Add([.. command]);
-            await using var captured = new MemoryStream();
-            await input.CopyToAsync(captured, ct);
-            StandardInputs.Add(captured.ToArray());
-            return resultFactory(command);
         }
 
         public Task StreamAsync(IReadOnlyList<string> command,

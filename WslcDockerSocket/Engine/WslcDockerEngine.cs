@@ -21,7 +21,7 @@ internal sealed class WslcDockerEngine : IDisposable
     private readonly WslcCliResourceCatalog _resourceCatalog;
     private readonly WslRuntimeDiagnosticsProvider _runtimeDiagnostics;
     private readonly Uri? _dockerSocketMountDockerHost;
-    private readonly WslcExecClient _execClient;
+    private readonly WslcEngineClient _engineClient;
     private int _disposed;
 
     public WslcDockerEngine(DockerSocketMountAdvertisement? mountAdvertisement = null)
@@ -36,7 +36,7 @@ internal sealed class WslcDockerEngine : IDisposable
         _containerCatalog = new WslcCliContainerCatalog(commandRunner);
         _imageCatalog = new WslcCliImageCatalog(commandRunner);
         _resourceCatalog = new WslcCliResourceCatalog(commandRunner);
-        _execClient = new WslcExecClient(commandRunner);
+        _engineClient = new WslcEngineClient(commandRunner);
         _runtimeDiagnostics = runtimeDiagnostics;
         _dockerSocketMountDockerHost = (mountAdvertisement ?? DockerSocketMountAdvertisement.None).DockerHost;
     }
@@ -194,18 +194,24 @@ internal sealed class WslcDockerEngine : IDisposable
         await RunMutationAsync(command, ct).ConfigureAwait(false);
     }
 
-    public async Task CopyArchiveToContainerAsync(string id, string path, Stream archive, CancellationToken ct)
+    public async Task CopyArchiveToContainerAsync(string id, string path, bool noOverwriteDirNonDir, bool copyUidGid,
+        Stream archive, CancellationToken ct)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(archive);
         ValidateArchiveDestinationPath(path);
         var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
-        var command = new[] { "container", "cp", "-", $"{container.Id}:{path}" };
-        var result = await _commandRunner.RunWithStandardInputAsync(command, archive, ct).ConfigureAwait(false);
-        if (result.ExitCode != 0)
-        {
-            ThrowMutationFailure(command, result, null);
-        }
+        await _engineClient.UploadArchiveAsync(container.Id, path, noOverwriteDirNonDir, copyUidGid, archive, ct)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Describes a path in the container, which Docker's CLI asks for before it copies something there.</summary>
+    public async Task<string> StatArchiveAsync(string id, string path, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        ValidateArchiveDestinationPath(path);
+        var container = await _containerCatalog.ResolveAsync(id, ct).ConfigureAwait(false);
+        return await _engineClient.StatArchiveAsync(container.Id, path, ct).ConfigureAwait(false);
     }
 
     public async Task WaitForContainerAsync(string id, HttpResponse response, CancellationToken ct)
@@ -423,20 +429,20 @@ internal sealed class WslcDockerEngine : IDisposable
 
         // Resolving first keeps execs to containers WSLC knows, and brings up the session the engine lives in.
         var container = await _containerCatalog.ResolveAsync(containerId, ct).ConfigureAwait(false);
-        return await _execClient.CreateAsync(container.Id, request, ct).ConfigureAwait(false);
+        return await _engineClient.CreateExecAsync(container.Id, request, ct).ConfigureAwait(false);
     }
 
     public Task<JsonElement> InspectExecAsync(string id, CancellationToken ct) =>
-        _execClient.InspectAsync(RequireExecId(id), ct);
+        _engineClient.InspectExecAsync(RequireExecId(id), ct);
 
     public Task ResizeExecAsync(string id, int height, int width, CancellationToken ct) =>
-        _execClient.ResizeAsync(RequireExecId(id), height, width, ct);
+        _engineClient.ResizeExecAsync(RequireExecId(id), height, width, ct);
 
     public Task<HttpResponseMessage> StartExecAsync(string id, DockerExecStartRequest request, CancellationToken ct) =>
-        _execClient.StartAsync(RequireExecId(id), request, ct);
+        _engineClient.StartExecAsync(RequireExecId(id), request, ct);
 
     public Task<ExecAttachment> AttachExecAsync(string id, DockerExecStartRequest request, CancellationToken ct) =>
-        _execClient.AttachAsync(RequireExecId(id), request, ct);
+        _engineClient.AttachExecAsync(RequireExecId(id), request, ct);
 
     /// <summary>
     /// An exec id goes into the path of an engine request, so nothing but the engine's own id shape may pass: a
@@ -536,7 +542,7 @@ internal sealed class WslcDockerEngine : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _execClient.Dispose();
+            _engineClient.Dispose();
         }
     }
 

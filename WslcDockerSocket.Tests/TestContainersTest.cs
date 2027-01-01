@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using DotNet.Testcontainers.Builders;
 using Testcontainers.Kafka;
 using Testcontainers.Redis;
@@ -37,6 +38,24 @@ public sealed class TestContainersTest
             .Build();
 
         await container.StartAsync(ct);
+    }
+
+    [Fact]
+    public async Task LargeResourceMappingArrivesWhole()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // Larger than Kestrel's default request limit, and far past where `wslc container cp -` cuts an archive off.
+        var content = RandomNumberGenerator.GetBytes(40 * 1024 * 1024);
+        await using var container = new ContainerBuilder("alpine:3.20.3")
+            .WithDockerEndpoint(ExpectedDockerHost)
+            .WithResourceMapping(content, "/data.bin")
+            .WithEntrypoint("sleep", "300")
+            .Build();
+
+        await container.StartAsync(ct);
+        var result = await container.ExecAsync(["sha256sum", "/data.bin"], ct);
+
+        Assert.StartsWith(Convert.ToHexStringLower(SHA256.HashData(content)), result.Stdout, StringComparison.Ordinal);
     }
 
     [Fact]

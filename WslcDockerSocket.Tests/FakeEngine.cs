@@ -34,7 +34,7 @@ internal sealed class FakeEngine(Func<FakeEngine.Request, FakeEngine.Reply> resp
     private async Task ServeAsync(PipeReader input, PipeWriter output)
     {
         var reader = input.AsStream();
-        while (await ReadRequestAsync(reader) is { } request)
+        while (await ReadRequestAsync(reader, output) is { } request)
         {
             Requests.Enqueue(request);
             var reply = respond(request);
@@ -53,7 +53,7 @@ internal sealed class FakeEngine(Func<FakeEngine.Request, FakeEngine.Reply> resp
         await output.CompleteAsync();
     }
 
-    private static async Task<Request?> ReadRequestAsync(Stream input)
+    private static async Task<Request?> ReadRequestAsync(Stream input, PipeWriter output)
     {
         var head = new StringBuilder();
         var one = new byte[1];
@@ -67,10 +67,43 @@ internal sealed class FakeEngine(Func<FakeEngine.Request, FakeEngine.Reply> resp
         var length = lines.Where(line => line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
             .Select(line => int.Parse(line["Content-Length:".Length..], System.Globalization.CultureInfo.InvariantCulture))
             .FirstOrDefault();
+        if (lines.Any(line => line.Equals("Expect: 100-continue", StringComparison.OrdinalIgnoreCase)))
+        {
+            await output.WriteAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray());
+        }
+
         var body = new byte[length];
         await input.ReadExactlyAsync(body);
         var request = lines[0].Split(' ');
+        if (lines.Any(line => line.Equals("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase)))
+        {
+            body = await ReadChunksAsync(input);
+        }
+
         return new Request(request[0], request[1], Encoding.UTF8.GetString(body));
+    }
+
+    private static async Task<byte[]> ReadChunksAsync(Stream input)
+    {
+        var body = new MemoryStream();
+        while (true)
+        {
+            var size = int.Parse(await ReadLineAsync(input), System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture);
+            var chunk = new byte[size];
+            await input.ReadExactlyAsync(chunk);
+            body.Write(chunk);
+            await ReadLineAsync(input);
+            if (size == 0) return body.ToArray();
+        }
+    }
+
+    private static async Task<string> ReadLineAsync(Stream input)
+    {
+        var line = new StringBuilder();
+        var one = new byte[1];
+        while (await input.ReadAsync(one) > 0 && one[0] != '\n') line.Append((char)one[0]);
+        return line.ToString().TrimEnd('\r');
     }
 
     internal sealed record Request(string Method, string Path, string Body);
