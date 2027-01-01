@@ -1,0 +1,207 @@
+namespace WslcDockerSocket.Engine;
+
+using System.Globalization;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Api;
+using Api.Contracts;
+
+/// <summary>A started exec.</summary>
+/// <param name="Stream">Carries the exec's input and output.</param>
+/// <param name="Head">The engine's response header block, to be passed on to the client.</param>
+/// <param name="Remainder">Output that arrived together with the header block.</param>
+internal sealed record ExecAttachment(EngineStream Stream, byte[] Head, byte[] Remainder) : IDisposable
+{
+    public void Dispose() => Stream.Dispose();
+}
+
+/// <summary>
+/// Drives execs through the Docker Engine API of the dockerd inside the WSLC session, because
+/// <c>wslc container exec</c> cannot serve an interactive one. Only the fields listed here are passed on.
+/// </summary>
+internal sealed class WslcExecClient : IDisposable
+{
+    private const int MaximumHeadBytes = 16 * 1024;
+    private readonly IWslcCommandRunner _runner;
+    private readonly HttpClient _http;
+
+    public WslcExecClient(IWslcCommandRunner runner)
+    {
+        _runner = runner;
+        _http = new HttpClient(new SocketsHttpHandler
+        {
+            ConnectCallback = (_, _) => ValueTask.FromResult<Stream>(runner.ConnectEngine()),
+            // Each connection is a wslc process, so idle ones are not kept for long.
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+        }) { BaseAddress = new Uri("http://engine") };
+    }
+
+    public void Dispose() => _http.Dispose();
+
+    public async Task<string> CreateAsync(string containerId, DockerExecCreateRequest request, CancellationToken ct)
+    {
+        var body = new
+        {
+            request.AttachStdin,
+            request.AttachStdout,
+            request.AttachStderr,
+            request.Tty,
+            request.Cmd,
+            request.Env,
+            request.WorkingDir,
+            request.User,
+            request.DetachKeys,
+            request.ConsoleSize,
+        };
+        using var response = await SendAsync(HttpMethod.Post, $"/containers/{containerId}/exec", body, ct)
+            .ConfigureAwait(false);
+        var created = await ReadJsonAsync(response, ct).ConfigureAwait(false);
+        return created.GetProperty("Id").GetString()!;
+    }
+
+    public async Task<JsonElement> InspectAsync(string execId, CancellationToken ct)
+    {
+        using var response = await SendAsync(HttpMethod.Get, $"/exec/{execId}/json", null, ct).ConfigureAwait(false);
+        return await ReadJsonAsync(response, ct).ConfigureAwait(false);
+    }
+
+    public async Task ResizeAsync(string execId, int height, int width, CancellationToken ct)
+    {
+        var path = string.Create(CultureInfo.InvariantCulture, $"/exec/{execId}/resize?h={height}&w={width}");
+        using var response = await SendAsync(HttpMethod.Post, path, null, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Starts an exec for a client that did not ask to upgrade the connection; the caller relays the response.</summary>
+    public Task<HttpResponseMessage> StartAsync(string execId, DockerExecStartRequest request, CancellationToken ct) =>
+        SendAsync(HttpMethod.Post, $"/exec/{execId}/start", StartBody(request), ct);
+
+    /// <summary>Starts an exec on a connection of its own, which then carries the exec's input and output.</summary>
+    public async Task<ExecAttachment> AttachAsync(string execId, DockerExecStartRequest request, CancellationToken ct)
+    {
+        var stream = _runner.ConnectEngine();
+        try
+        {
+            var body = JsonSerializer.SerializeToUtf8Bytes(StartBody(request), DockerJson.Options);
+            var head = Encoding.ASCII.GetBytes(string.Create(CultureInfo.InvariantCulture,
+                $"POST /exec/{execId}/start HTTP/1.1\r\nHost: engine\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\n\r\n"));
+            await stream.WriteAsync((byte[])[.. head, .. body], ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+            return await ReadUpgradeAsync(stream, ct).ConfigureAwait(false);
+        }
+        catch (IOException exception)
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw Unreachable(exception.Message);
+        }
+        catch
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static object StartBody(DockerExecStartRequest request) =>
+        // The engine refuses a console size for an exec without a terminal.
+        request is { Tty: true, ConsoleSize: { } size }
+            ? new { request.Detach, request.Tty, ConsoleSize = size }
+            : new { request.Detach, request.Tty };
+
+    private static async Task<ExecAttachment> ReadUpgradeAsync(EngineStream stream, CancellationToken ct)
+    {
+        var received = new MemoryStream();
+        var buffer = new byte[4096];
+        int end;
+        while ((end = received.GetBuffer().AsSpan(0, (int)received.Length).IndexOf("\r\n\r\n"u8)) < 0)
+        {
+            var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (read == 0 || received.Length + read > MaximumHeadBytes) throw Unreachable("no valid response");
+            received.Write(buffer, 0, read);
+        }
+
+        var bytes = received.ToArray();
+        var head = bytes[..(end + 4)];
+        var text = Encoding.ASCII.GetString(head);
+        var parts = text.Split(' ', 3);
+        if (parts.Length < 2 || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var status))
+        {
+            throw Unreachable("no valid response");
+        }
+
+        if (status is (int)HttpStatusCode.SwitchingProtocols or (int)HttpStatusCode.OK)
+        {
+            return new ExecAttachment(stream, head, bytes[head.Length..]);
+        }
+
+        // A refusal carries the reason as a JSON body of a declared length.
+        var length = text.Split("\r\n").Select(line => line.Split(':', 2))
+            .Where(header => header.Length == 2 && header[0].Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+            .Select(header => int.TryParse(header[1].Trim(), CultureInfo.InvariantCulture, out var value) ? value : 0)
+            .FirstOrDefault();
+        length = Math.Clamp(length, 0, MaximumHeadBytes);
+        while (received.Length - head.Length < length)
+        {
+            var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (read == 0) break;
+            received.Write(buffer, 0, read);
+        }
+
+        var body = received.ToArray().AsSpan(head.Length);
+        throw new DockerApiException(status, ReadErrorMessage(Encoding.UTF8.GetString(body)));
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, object? body, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(method, path);
+        if (body is not null)
+        {
+            request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(body, DockerJson.Options));
+            request.Content.Headers.ContentType = new("application/json");
+        }
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException exception)
+        {
+            throw Unreachable(exception.InnerException?.Message ?? exception.Message);
+        }
+
+        if (response.IsSuccessStatusCode) return response;
+        using (response)
+        {
+            throw new DockerApiException((int)response.StatusCode,
+                ReadErrorMessage(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false)));
+        }
+    }
+
+    private static async Task<JsonElement> ReadJsonAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        using var document = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false));
+        return document.RootElement.Clone();
+    }
+
+    private static string ReadErrorMessage(string body)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("message", out var message)
+                && message.GetString() is { Length: > 0 } text)
+            {
+                return text;
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return body.Trim();
+    }
+
+    private static DockerApiException Unreachable(string detail) => new(StatusCodes.Status500InternalServerError,
+        $"Cannot reach the container engine inside the WSLC session: {detail}");
+}

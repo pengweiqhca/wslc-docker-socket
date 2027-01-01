@@ -1,5 +1,4 @@
 using System.Buffers.Text;
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -22,8 +21,7 @@ internal sealed class WslcDockerEngine : IDisposable
     private readonly WslcCliResourceCatalog _resourceCatalog;
     private readonly WslRuntimeDiagnosticsProvider _runtimeDiagnostics;
     private readonly Uri? _dockerSocketMountDockerHost;
-    // Exec records are transient request metadata only; container existence and lifecycle always come from WSLC.
-    private readonly ConcurrentDictionary<string, DockerExecState> _execs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly WslcExecClient _execClient;
     private int _disposed;
 
     public WslcDockerEngine(DockerSocketMountAdvertisement? mountAdvertisement = null)
@@ -38,6 +36,7 @@ internal sealed class WslcDockerEngine : IDisposable
         _containerCatalog = new WslcCliContainerCatalog(commandRunner);
         _imageCatalog = new WslcCliImageCatalog(commandRunner);
         _resourceCatalog = new WslcCliResourceCatalog(commandRunner);
+        _execClient = new WslcExecClient(commandRunner);
         _runtimeDiagnostics = runtimeDiagnostics;
         _dockerSocketMountDockerHost = (mountAdvertisement ?? DockerSocketMountAdvertisement.None).DockerHost;
     }
@@ -250,8 +249,6 @@ internal sealed class WslcDockerEngine : IDisposable
 
         command.Add(container.Id);
         await RunMutationAsync(command, ct).ConfigureAwait(false);
-        _execs.Where(entry => entry.Value.ContainerId.Equals(container.Id, StringComparison.OrdinalIgnoreCase))
-            .Select(entry => entry.Key).ToList().ForEach(execId => _execs.TryRemove(execId, out _));
     }
 
     public Task<JsonElement> InspectContainerAsync(string id, CancellationToken ct) => _containerCatalog.InspectAsync(id, ct);
@@ -409,49 +406,48 @@ internal sealed class WslcDockerEngine : IDisposable
         ];
     }
 
-    public async Task<DockerExecState> CreateExecAsync(string containerId, DockerExecCreateRequest request, CancellationToken ct)
+    public async Task<string> CreateExecAsync(string containerId, DockerExecCreateRequest request, CancellationToken ct)
     {
+        ThrowIfDisposed();
         if (request.Cmd is not { Length: > 0 })
         {
             throw new DockerApiException(StatusCodes.Status400BadRequest, "Exec command is required");
         }
 
-        // The exec output is collected and sent back multiplexed, so a terminal or an input stream cannot be served.
-        if (request.Tty || request.AttachStdin)
-        {
-            throw new DockerApiException(StatusCodes.Status501NotImplemented,
-                "Interactive and TTY execs are not supported by the WSLC Docker socket yet.");
-        }
-
+        // A privileged exec would hand the client the capabilities of the session's virtual machine.
         if (request.Privileged)
         {
             throw new DockerApiException(StatusCodes.Status501NotImplemented,
                 "Privileged execs are not supported by the WSLC Docker socket yet.");
         }
 
-        var options = BuildExecOptions(request);
+        // Resolving first keeps execs to containers WSLC knows, and brings up the session the engine lives in.
         var container = await _containerCatalog.ResolveAsync(containerId, ct).ConfigureAwait(false);
-        if (container.DockerState != "running")
-        {
-            throw new DockerApiException(StatusCodes.Status409Conflict, $"Container {container.Id} is not running");
-        }
-
-        var exec = new DockerExecState(Guid.NewGuid().ToString("N"), container.Id, request.Cmd, options);
-        if (!_execs.TryAdd(exec.Id, exec))
-        {
-            throw new DockerApiException(StatusCodes.Status500InternalServerError, "Failed to record the exec instance.");
-        }
-
-        return exec;
+        return await _execClient.CreateAsync(container.Id, request, ct).ConfigureAwait(false);
     }
 
-    private static List<string> BuildExecOptions(DockerExecCreateRequest request)
+    public Task<JsonElement> InspectExecAsync(string id, CancellationToken ct) =>
+        _execClient.InspectAsync(RequireExecId(id), ct);
+
+    public Task ResizeExecAsync(string id, int height, int width, CancellationToken ct) =>
+        _execClient.ResizeAsync(RequireExecId(id), height, width, ct);
+
+    public Task<HttpResponseMessage> StartExecAsync(string id, DockerExecStartRequest request, CancellationToken ct) =>
+        _execClient.StartAsync(RequireExecId(id), request, ct);
+
+    public Task<ExecAttachment> AttachExecAsync(string id, DockerExecStartRequest request, CancellationToken ct) =>
+        _execClient.AttachAsync(RequireExecId(id), request, ct);
+
+    /// <summary>
+    /// An exec id goes into the path of an engine request, so nothing but the engine's own id shape may pass: a
+    /// crafted one could otherwise reach any endpoint of the engine.
+    /// </summary>
+    private string RequireExecId(string id)
     {
-        var options = new List<string>();
-        if (!string.IsNullOrEmpty(request.User)) options.AddRange(["--user", request.User]);
-        if (!string.IsNullOrEmpty(request.WorkingDir)) options.AddRange(["--workdir", request.WorkingDir]);
-        foreach (var variable in request.Env ?? []) AddEnvironment(options, variable);
-        return options;
+        ThrowIfDisposed();
+        return id.Length == 64 && id.All(char.IsAsciiHexDigitLower)
+            ? id
+            : throw new DockerApiException(StatusCodes.Status404NotFound, $"No such exec instance: {id}");
     }
 
     private static void AddEnvironment(List<string> command, string variable)
@@ -459,41 +455,6 @@ internal sealed class WslcDockerEngine : IDisposable
         // Never pass a bare name on: wslc would fill in the value from the environment of this process.
         DockerEnvironment.Parse([variable]);
         command.AddRange(["--env", variable]);
-    }
-
-    public void EnsureExecExists(string id)
-    {
-        if (!_execs.ContainsKey(id))
-        {
-            throw new DockerApiException(StatusCodes.Status404NotFound, $"No such exec instance: {id}");
-        }
-    }
-
-    public async Task<IReadOnlyList<DockerOutputFrame>> StartExecAsync(string id, CancellationToken ct)
-    {
-        if (!_execs.TryGetValue(id, out var exec))
-        {
-            throw new DockerApiException(StatusCodes.Status404NotFound, $"No such exec instance: {id}");
-        }
-
-        var result = await exec.StartAsync(_commandRunner, ct).ConfigureAwait(false);
-        return DockerStreams.FromStdoutAndStderr(result.StandardOutputBytes, result.StandardErrorBytes);
-    }
-
-    public object InspectExec(string id)
-    {
-        if (!_execs.TryGetValue(id, out var exec))
-        {
-            throw new DockerApiException(StatusCodes.Status404NotFound, $"No such exec instance: {id}");
-        }
-
-        return new
-        {
-            ID = exec.Id,
-            exec.Running,
-            exec.ExitCode,
-            ProcessConfig = new { Entrypoint = exec.Command[0], Arguments = exec.Command.Skip(1) },
-        };
     }
 
     public async Task StreamLogsAsync(string id, Func<DockerOutputFrame, CancellationToken, ValueTask> writeFrameAsync, CancellationToken ct)
@@ -575,7 +536,7 @@ internal sealed class WslcDockerEngine : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _execs.Clear();
+            _execClient.Dispose();
         }
     }
 

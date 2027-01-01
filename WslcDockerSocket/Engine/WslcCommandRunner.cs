@@ -27,6 +27,12 @@ internal interface IWslcCommandRunner
     /// </summary>
     Task<int> StreamConsoleLinesAsync(IReadOnlyList<string> command,
         Func<string, CancellationToken, ValueTask> writeLineAsync, CancellationToken ct);
+
+    /// <summary>
+    /// Opens a connection to the Docker Engine API of the dockerd inside the session. The session must exist,
+    /// which any command run through this runner beforehand ensures.
+    /// </summary>
+    EngineStream ConnectEngine();
 }
 
 internal readonly record struct WslcCommandResult(string StandardOutput, string StandardError, int ExitCode);
@@ -279,6 +285,26 @@ internal sealed class WslcCommandRunner(string? session = null) : IWslcCommandRu
         finally
         {
             lines.TryComplete(failure);
+        }
+    }
+
+    public EngineStream ConnectEngine()
+    {
+        // wslc has no API for this; the session's own docker CLI relays its standard streams to dockerd.
+        var process = Start(BuildArguments(["system", "session", "run", "docker", "system", "dial-stdio"], session),
+            redirectStandardInput: true);
+        return new ProcessEngineStream(process, ReadErrorAsync(process.StandardError));
+    }
+
+    private static async Task<string> ReadErrorAsync(StreamReader reader)
+    {
+        try
+        {
+            return (await ReadBoundedAsync(reader).ConfigureAwait(false)).Value;
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            return string.Empty; // The connection was closed while stderr was still open.
         }
     }
 

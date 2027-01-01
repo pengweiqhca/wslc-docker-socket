@@ -11,7 +11,7 @@ internal static partial class DockerApiApplicationExtensions
         "Image history is not supported by the WSLC Docker socket because WSLC reports no per-layer build history.";
 
     private const string TtyResizeUnsupported =
-        "TTY resize is not supported by the WSLC Docker socket because containers and execs run without a TTY.";
+        "TTY resize is not supported by the WSLC Docker socket because containers run without a TTY.";
 
     public static IApplicationBuilder UseDockerApiExceptionHandler(this IApplicationBuilder app)
     {
@@ -160,16 +160,23 @@ internal static partial class DockerApiApplicationExtensions
                 : DockerResults.Error(StatusCodes.Status501NotImplemented,
                     "Attach is not supported by the WSLC Docker socket yet."));
 
-        // Containers reject Tty and execs run without one, so there is no TTY whose dimensions could change.
+        // Containers reject Tty, so there is no TTY whose dimensions could change.
         app.MapPost("/containers/{id}/resize", () => DockerResults.Error(StatusCodes.Status501NotImplemented, TtyResizeUnsupported));
-        app.MapPost("/exec/{id}/resize", () => DockerResults.Error(StatusCodes.Status501NotImplemented, TtyResizeUnsupported));
+        app.MapPost("/exec/{id}/resize",
+            async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
+            {
+                await engine.ResizeExecAsync(id, DockerQuery.ReadInt32(context.Request.Query, "h") ?? 0,
+                    DockerQuery.ReadInt32(context.Request.Query, "w") ?? 0, ct).ConfigureAwait(false);
+                return Results.StatusCode(StatusCodes.Status200OK);
+            });
 
         app.MapPost("/containers/{id}/exec",
             async (string id, DockerExecCreateRequest request, WslcDockerEngine engine, CancellationToken ct) =>
-                Results.Json(new { (await engine.CreateExecAsync(id, request, ct).ConfigureAwait(false)).Id },
+                Results.Json(new { Id = await engine.CreateExecAsync(id, request, ct).ConfigureAwait(false) },
                     statusCode: StatusCodes.Status201Created));
         app.MapPost("/exec/{id}/start", StartExecAsync);
-        app.MapGet("/exec/{id}/json", (string id, WslcDockerEngine engine) => Results.Json(engine.InspectExec(id)));
+        app.MapGet("/exec/{id}/json", async (string id, WslcDockerEngine engine, CancellationToken ct) =>
+            Results.Json(await engine.InspectExecAsync(id, ct).ConfigureAwait(false)));
 
         app.MapDelete("/containers/{id}",
             async (string id, HttpContext context, WslcDockerEngine engine, CancellationToken ct) =>
@@ -313,10 +320,19 @@ internal static partial class DockerApiApplicationExtensions
         await context.Response.Body.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    private static async Task StartExecAsync(string id, HttpContext context, WslcDockerEngine engine,
-        CancellationToken ct) => await DockerStreams
-        .WriteFramesAsync(context.Response, await engine.StartExecAsync(id, ct).ConfigureAwait(false), ct)
-        .ConfigureAwait(false);
+    /// <summary>
+    /// Serves a start that did not ask to upgrade the connection, such as a detached one. The upgraded ones never get
+    /// here; <c>DockerExecHijackConnectionHandler</c> takes them over.
+    /// </summary>
+    private static async Task StartExecAsync(string id, DockerExecStartRequest request, HttpContext context,
+        WslcDockerEngine engine, CancellationToken ct)
+    {
+        using var response = await engine.StartExecAsync(id, request, ct).ConfigureAwait(false);
+        context.Response.StatusCode = (int)response.StatusCode;
+        context.Response.ContentType = response.Content.Headers.ContentType?.ToString();
+        var output = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await output.CopyToAsync(context.Response.Body, ct).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Unlike logs/exec, events are plain JSON lines with no Docker stream-multiplex framing, so this writes

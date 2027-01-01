@@ -151,7 +151,6 @@ public sealed class DockerApiContractTest(IHttpClientFactory factory)
     [Theory]
     [InlineData("/v1.43/containers/id/resize?h=40&w=120")]
     [InlineData("/containers/id/resize?h=40&w=120")]
-    [InlineData("/v1.43/exec/id/resize?h=40&w=120")]
     public async Task TtyResizeReportsThatNoTtyExistsInsteadOfAnUnknownEndpoint(string path)
     {
         var ct = TestContext.Current.CancellationToken;
@@ -169,6 +168,18 @@ public sealed class DockerApiContractTest(IHttpClientFactory factory)
 
         Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
         await AssertDockerErrorAsync(response, "'scope' filter", ct);
+    }
+
+    [Theory]
+    [InlineData("/v1.43/exec/id/resize?h=40&w=120")]
+    [InlineData("/v1.43/exec/id/start")]
+    public async Task ResizingOrStartingAnUnknownExecReportsThatItDoesNotExist(string path)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var response = await _client.PostAsync(path, JsonContent.Create(new { }), ct);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        await AssertDockerErrorAsync(response, "No such exec instance: id", ct);
     }
 
     [Fact]

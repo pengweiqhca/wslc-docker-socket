@@ -61,6 +61,12 @@ builder.Services.PostConfigure<NamedPipeTransportOptions>(options =>
         AccessControlType.Allow));
 
     options.PipeSecurity = security;
+
+    // Over a named pipe Docker's clients signal the end of their input with an empty message, which only a
+    // message-mode pipe carries; dockerd's own pipe is one. Without it `docker exec -i` never sees its input end.
+    options.CreateNamedPipeServerStream = context => NamedPipeServerStreamAcl.Create(
+        context.NamedPipeEndPoint.PipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+        PipeTransmissionMode.Message, context.PipeOptions, inBufferSize: 0, outBufferSize: 0, context.PipeSecurity);
 });
 
 builder.Services.ConfigureHttpJsonOptions(options =>

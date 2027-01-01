@@ -1,5 +1,3 @@
-using System.IO.Pipelines;
-using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using WslcDockerSocket.Api;
@@ -10,7 +8,7 @@ using RecordingRunner = WslcDockerSocket.Tests.WslcCliDefaultScopeTest.Recording
 
 namespace WslcDockerSocket.Tests;
 
-public sealed class ContainerCreateAndExecTest
+public sealed class ContainerCreateTest
 {
     private const string Image = "docker.io/library/alpine:latest";
 
@@ -140,99 +138,6 @@ public sealed class ContainerCreateAndExecTest
         Assert.Empty(runner.Commands);
     }
 
-    [Fact]
-    public async Task ExecPassesUserWorkingDirectoryAndEnvironment()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        var runner = RunningContainerRunner();
-        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-
-        var exec = await engine.CreateExecAsync("demo", new DockerExecCreateRequest
-        {
-            Cmd = ["env"],
-            User = "1000",
-            WorkingDir = "/srv",
-            Env = ["A=1", "B=x=y z", "C="],
-        }, ct);
-        await engine.StartExecAsync(exec.Id, ct);
-
-        Assert.Equal(
-            [
-                "container", "exec", "--user", "1000", "--workdir", "/srv", "--env", "A=1", "--env", "B=x=y z", "--env",
-                "C=", "container-1", "env",
-            ],
-            runner.Commands[^1]);
-    }
-
-    [Theory]
-    [InlineData("SECRET")]
-    [InlineData("=value")]
-    public async Task ExecNeverPassesABareVariableNameToWslc(string variable)
-    {
-        // wslc would copy the value of a bare name from the adapter's own environment into the container.
-        var runner = RunningContainerRunner();
-        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-
-        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.CreateExecAsync("demo",
-            new DockerExecCreateRequest { Cmd = ["env"], Env = [variable] }, TestContext.Current.CancellationToken));
-
-        Assert.Equal(StatusCodes.Status400BadRequest, exception.StatusCode);
-        Assert.Empty(runner.Commands);
-    }
-
-    [Theory]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(false, false, true)]
-    public async Task ExecRejectsWhatItCannotServe(bool tty, bool stdin, bool privileged)
-    {
-        var runner = RunningContainerRunner();
-        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-
-        var exception = await Assert.ThrowsAsync<DockerApiException>(() => engine.CreateExecAsync("demo",
-            new DockerExecCreateRequest { Cmd = ["sh"], Tty = tty, AttachStdin = stdin, Privileged = privileged },
-            TestContext.Current.CancellationToken));
-
-        Assert.Equal(StatusCodes.Status501NotImplemented, exception.StatusCode);
-        Assert.Empty(runner.Commands);
-    }
-
-    [Fact]
-    public async Task UpgradedExecStartSwitchesProtocolsAndAnswersAClientThatStoppedSending()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        // Over TCP, Docker's CLI half-closes while the command runs, which Kestrel reports as a closed connection.
-        using var closed = new CancellationTokenSource();
-        var runner = new RecordingRunner(command =>
-        {
-            if (command[1] == "exec") closed.Cancel();
-            return command[1] == "list"
-                ? new WslcCommandResult("{\"Id\":\"container-1\",\"Name\":\"demo\",\"Image\":\"redis\",\"State\":2}", string.Empty, 0)
-                : new WslcCommandResult("uid=1000\n", string.Empty, 0);
-        });
-        using var engine = new WslcDockerEngine(runner, new WslRuntimeDiagnosticsProvider());
-        var exec = await engine.CreateExecAsync("demo", new DockerExecCreateRequest { Cmd = ["id"], User = "1000" }, ct);
-        var input = new Pipe();
-        var output = new Pipe();
-        await input.Writer.WriteAsync(Encoding.ASCII.GetBytes(
-            $"POST /v1.43/exec/{exec.Id}/start HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 0\r\n\r\n"), ct);
-        var connection = new DefaultConnectionContext
-        {
-            Transport = new Transport(input.Reader, output.Writer),
-            ConnectionClosed = closed.Token,
-        };
-
-        await new DockerExecHijackConnectionHandler(engine).HandleAsync(connection, _ => Task.CompletedTask);
-
-        using var response = new MemoryStream();
-        await output.Reader.CopyToAsync(response, ct);
-        // Docker's CLI accepts nothing but 101 for an upgraded request.
-        var text = Encoding.ASCII.GetString(response.ToArray());
-        Assert.StartsWith("HTTP/1.1 101 ", text, StringComparison.Ordinal);
-        Assert.EndsWith("uid=1000\n", text, StringComparison.Ordinal);
-        Assert.Equal(["container", "exec", "--user", "1000", "container-1", "id"], runner.Commands[^1]);
-    }
-
     [Theory]
     [InlineData("mine", "mine")]
     [InlineData("", "")]
@@ -261,11 +166,4 @@ public sealed class ContainerCreateAndExecTest
         command.Take(2).SequenceEqual(["container", "create"])
             ? new WslcCommandResult("created-1\n", string.Empty, 0)
             : new WslcCommandResult("{\"Id\":\"created-1\",\"Name\":\"demo\",\"Image\":\"alpine\",\"State\":1}", string.Empty, 0));
-
-    private static RecordingRunner RunningContainerRunner() => new(command =>
-        command.SequenceEqual(["container", "list", "-a", "--format", "json"])
-            ? new WslcCommandResult("{\"Id\":\"container-1\",\"Name\":\"demo\",\"Image\":\"redis\",\"State\":2}", string.Empty, 0)
-            : new WslcCommandResult("uid=1000\n", string.Empty, 0));
-
-    private sealed record Transport(PipeReader Input, PipeWriter Output) : IDuplexPipe;
 }

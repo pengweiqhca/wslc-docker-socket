@@ -225,5 +225,24 @@ internal sealed class DockerExecCreateRequest
 
     public bool AttachStdin { get; set; }
 
+    public bool AttachStdout { get; set; }
+
+    public bool AttachStderr { get; set; }
+
+    public string? DetachKeys { get; set; }
+
+    /// <summary>Terminal height and width.</summary>
+    public int[]? ConsoleSize { get; set; }
+
     public bool Privileged { get; set; }
+}
+
+internal sealed class DockerExecStartRequest
+{
+    public bool Detach { get; set; }
+
+    public bool Tty { get; set; }
+
+    /// <summary>Terminal height and width.</summary>
+    public int[]? ConsoleSize { get; set; }
 }

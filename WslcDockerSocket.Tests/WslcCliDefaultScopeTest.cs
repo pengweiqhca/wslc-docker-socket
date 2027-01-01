@@ -590,23 +590,6 @@ public sealed class WslcCliDefaultScopeTest
     }
 
     [Fact]
-    public async Task ExecPreservesSeparateHostPipesAndExitCode()
-    {
-        var runner = new RecordingRunner(command =>
-        {
-            Assert.Equal(["container", "exec", "container-1", "sh", "-c", "echo out; echo err >&2; exit 7"], command);
-            return new WslcCommandResult("out\n", "err\n", 7);
-        });
-        var exec = new DockerExecState("exec-1", "container-1", ["sh", "-c", "echo out; echo err >&2; exit 7"]);
-        var result = await exec.StartAsync(runner, TestContext.Current.CancellationToken);
-        Assert.Equal("out\n", System.Text.Encoding.UTF8.GetString(result.StandardOutputBytes));
-        Assert.Equal("err\n", System.Text.Encoding.UTF8.GetString(result.StandardErrorBytes));
-        Assert.Equal(7, exec.ExitCode);
-        Assert.False(exec.Running);
-        AssertDefaultScope(runner);
-    }
-
-    [Fact]
     public async Task FollowingLogsForwardsSeparatePipesWithAnUnqualifiedCliVector()
     {
         var runner = new RecordingRunner(
@@ -1014,6 +997,10 @@ public sealed class WslcCliDefaultScopeTest
 
         public Func<IReadOnlyList<string>, Func<string, CancellationToken, ValueTask>, CancellationToken, Task<int>>?
             ConsoleLines { get; init; }
+
+        public Func<EngineStream>? Engine { get; init; }
+
+        public EngineStream ConnectEngine() => Engine?.Invoke() ?? throw new InvalidOperationException("No engine.");
 
         public List<IReadOnlyList<string>> Commands { get; } = [];
         public List<byte[]> StandardInputs { get; } = [];
